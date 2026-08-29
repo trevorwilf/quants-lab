@@ -47,6 +47,18 @@ param(
 $ErrorActionPreference = "Stop"
 $Container = "ql-jupyter"
 
+# PowerShell 7+ REQUIRED. Under Windows PowerShell 5.1 the `docker exec $Container bash -lc $inner`
+# below is mangled by 5.1's native-argument quoting -- the embedded double-quoted config path
+# breaks the heredoc, so bash receives a truncated script, prints only "[rebuild]" and exits 0.
+# The rebuild then SILENTLY NO-OPS while reporting success (2026-07-18 incident: a hand-run under
+# powershell.exe built nothing yet returned exit 0, which falsely cleared MATRICES_STALE.flag --
+# only the nb10 readiness gate caught the stale matrix). The scheduled task uses pwsh; a human
+# running this by hand must too.
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    Write-Error "rebuild_scan_matrices.ps1 requires PowerShell 7+ (pwsh); under Windows PowerShell $($PSVersionTable.PSVersion) the in-container build silently no-ops. Re-run with:  pwsh -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+    exit 1
+}
+
 $running = docker ps --filter "name=$Container" --filter "status=running" --format "{{.Names}}"
 if ($running -ne $Container) {
     Write-Error "Container '$Container' is not running. Start the stack first:`n  docker compose -f quantslab_desktop_compose.yaml up -d"
@@ -127,6 +139,16 @@ $ErrorActionPreference = "Continue"
 docker exec $Container bash -lc $inner 2>&1 | Tee-Object -FilePath $hostLog
 $code = $LASTEXITCODE
 $ErrorActionPreference = $prevEAP
+# Belt-and-suspenders success assertion: the inner python prints "[rebuild] DONE all configs"
+# ONLY after BOTH scopes of EVERY config have built+verified. If that sentinel is absent we
+# treat the run as FAILED even when $code -eq 0 -- a docker-exec pipe that dies mid-heredoc can
+# exit 0 while building nothing (2026-07-18: such a no-op returned exit 0 and its caller then
+# falsely cleared MATRICES_STALE.flag). Fail loud so the stale-matrix flag is preserved.
+$sentinelOk = [bool](Select-String -LiteralPath $hostLog -Pattern 'DONE all configs' -Quiet -ErrorAction SilentlyContinue)
+if ($code -eq 0 -and -not $sentinelOk) {
+    Write-Error "scan-matrix rebuild reported success (exit 0) but did NOT emit the '[rebuild] DONE all configs' sentinel -- the in-container build did not run to completion (see $hostLog). Treating as FAILURE."
+    exit 1
+}
 if ($code -ne 0) {
     Write-Error "scan-matrix rebuild FAILED (exit $code) - see $hostLog"
 }

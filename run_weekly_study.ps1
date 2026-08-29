@@ -15,6 +15,9 @@
       Start-ScheduledTask -TaskName "bowaka_v2 weekly study run"
 
   Flow:
+    PREP    Claim Docker cleanup ownership from the weekly wrapper, or—when
+            launched manually—capture/start Docker Desktop and the Compose stack.
+            A final outer cleanup restores the exact pre-run state.
     STEP 0  container up + STUDY GUARD (abort if a study/sweep is already active —
             never start a second study on the same store)
     STEP 1  notebook-10 READINESS gate (scripts/check_nb10_ready.py: contract
@@ -34,7 +37,8 @@
             All normal artifacts (reports, deployable YAMLs, the Postgres
             study) are produced exactly as in a manual run.
     STEP 4  FINALLY: restart xmrig from $XmrigDir — only if STEP 2 stopped it —
-            on success AND on failure. A papermill failure additionally writes
+            on success AND on failure; then restore the original Compose and
+            Docker Desktop state. A papermill failure additionally writes
             WEEKLY_STUDY_FAILED.flag with the log pointer (the weekly wrapper
             escalates a present flag at its next run).
 
@@ -45,6 +49,9 @@ param(
     [string] $Container = "ql-jupyter",
     [string] $XmrigDir  = "E:\xmrig-6.25.0",
     [string] $XmrigExe  = "xmrig_6.26.0_Custome.exe",
+    [int] $DockerDesktopStartTimeoutSec = 300,
+    [int] $DockerDesktopStopTimeoutSec  = 180,
+    [int] $ComposeStartTimeoutSec       = 600,
     [switch] $DryRun
 )
 $ErrorActionPreference = "Stop"
@@ -57,6 +64,10 @@ $labDir   = "/quants-lab/research_notebooks/bowaka_v2_lab"
 $nbIn     = "$labDir/notebooks/10_optuna_walkforward.ipynb"
 $nbOutRel = "research_notebooks/bowaka_v2_lab/notebooks/runs/10_optuna_walkforward_$ts.ipynb"
 $nbOut    = "/quants-lab/$nbOutRel"
+$composeFile = Join-Path $repo "quantslab_desktop_compose.yaml"
+$lifecycleScript = Join-Path $repo "scripts\windows_docker_lifecycle.ps1"
+$lifecycleStatePath = Join-Path $repo "WEEKLY_DOCKER_LIFECYCLE.json"
+$dockerCleanupSuppressed = $false
 
 function Log([string]$m) {
     $line = "[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $m
@@ -65,6 +76,53 @@ function Log([string]$m) {
 }
 
 Log "=== run_weekly_study start (DryRun=$DryRun) ==="
+
+if (-not (Test-Path -LiteralPath $lifecycleScript)) {
+    Log "FATAL: Docker lifecycle helper is missing: $lifecycleScript"
+    exit 1
+}
+. $lifecycleScript
+$dockerLogger = { param([string]$message) Log $message }
+
+try {
+    # The normal path claims the wrapper's handoff.  A manual invocation has
+    # no handoff, so it creates and owns a complete lifecycle transaction.
+    $lifecycle = Claim-WeeklyDockerLifecycle `
+        -StatePath $lifecycleStatePath `
+        -Logger $dockerLogger
+
+    if ($null -eq $lifecycle) {
+        $existingLifecycle = Read-WeeklyDockerLifecycleState -StatePath $lifecycleStatePath
+        if ($null -ne $existingLifecycle) {
+            $ownerStillRunning = $false
+            if ($existingLifecycle.owner_pid -and ([int]$existingLifecycle.owner_pid -ne $PID)) {
+                $ownerStillRunning = $null -ne (Get-Process -Id ([int]$existingLifecycle.owner_pid) -ErrorAction SilentlyContinue)
+            }
+            if ($ownerStillRunning) {
+                $dockerCleanupSuppressed = $true
+                Log "FATAL: Docker lifecycle run $($existingLifecycle.run_id) is already owned by live process $($existingLifecycle.owner_pid); refusing a concurrent study."
+                exit 1
+            }
+            Log "Recovering abandoned Docker lifecycle run $($existingLifecycle.run_id) before this manual/unclaimed study starts."
+            Restore-WeeklyDockerLifecycle `
+                -StatePath $lifecycleStatePath `
+                -DesktopStartTimeoutSeconds $DockerDesktopStartTimeoutSec `
+                -DesktopStopTimeoutSeconds $DockerDesktopStopTimeoutSec `
+                -ComposeStartTimeoutSeconds $ComposeStartTimeoutSec `
+                -Logger $dockerLogger
+        }
+
+        $lifecycle = Initialize-WeeklyDockerLifecycle `
+            -RepoRoot $repo `
+            -ComposeFile $composeFile `
+            -StatePath $lifecycleStatePath `
+            -CleanupOwner "study" `
+            -JupyterContainer $Container `
+            -DesktopStartTimeoutSeconds $DockerDesktopStartTimeoutSec `
+            -ComposeStartTimeoutSeconds $ComposeStartTimeoutSec `
+            -Logger $dockerLogger
+        Log "No wrapper handoff was present; this study owns lifecycle run $($lifecycle.run_id)."
+    }
 
 # --- container up? -----------------------------------------------------------
 $running = docker ps --filter "name=$Container" --filter "status=running" --format "{{.Names}}"
@@ -173,8 +231,31 @@ if ($code -ne 0) {
 }
 if (Test-Path -LiteralPath $failFlag) { Remove-Item -LiteralPath $failFlag -Force; Log "Cleared $failFlag." }
 Log "Weekly study COMPLETE. Executed notebook: $nbOutRel (open it in Jupyter for full cell outputs)."
-Log "=== run_weekly_study DONE ==="
+Log "=== run_weekly_study workload DONE -- restoring Docker lifecycle ==="
 exit 0
+} finally {
+    if (-not $dockerCleanupSuppressed -and (Test-Path -LiteralPath $lifecycleStatePath)) {
+        $finalState = Read-WeeklyDockerLifecycleState -StatePath $lifecycleStatePath
+        if (($null -ne $finalState) -and
+            ($finalState.cleanup_owner -eq "study") -and
+            ([int]$finalState.owner_pid -eq $PID)) {
+            try {
+                Restore-WeeklyDockerLifecycle `
+                    -StatePath $lifecycleStatePath `
+                    -DesktopStartTimeoutSeconds $DockerDesktopStartTimeoutSec `
+                    -DesktopStopTimeoutSeconds $DockerDesktopStopTimeoutSec `
+                    -ComposeStartTimeoutSeconds $ComposeStartTimeoutSec `
+                    -Logger $dockerLogger
+                Log "=== run_weekly_study DONE -- Docker state restored ==="
+            } catch {
+                Log "FATAL: Docker lifecycle restoration failed: $($_.Exception.Message). State retained at $lifecycleStatePath for recovery on the next run."
+                throw
+            }
+        } else {
+            Log "Docker lifecycle state is not owned by this study process; leaving it untouched."
+        }
+    }
+}
 
 # ------------------------------------------------------------------------------
 # REGISTER the on-demand aux task (one-time; RunLevel Highest so an elevated
@@ -187,5 +268,6 @@ exit 0
 #   Register-ScheduledTask -TaskName "bowaka_v2 weekly study run" -Action $act -Principal $prn -Settings $set -Force
 #
 # (No trigger: STEP 6 of scheduled_weekly_refresh.ps1 starts it, or run it by
-#  hand with Start-ScheduledTask.)
+#  hand with Start-ScheduledTask. Docker Desktop/the Compose stack may be off;
+#  the script starts and later restores them.)
 # ------------------------------------------------------------------------------

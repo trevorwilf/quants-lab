@@ -18,6 +18,13 @@
   merely leave matrices stale. Therefore if a study/sweep is active we defer the
   ENTIRE run; next week's -LookbackDays 15 re-covers the skipped week.
 
+  Docker lifecycle:
+    Before STEP 0, the wrapper snapshots whether Docker Desktop and each Quants
+    Lab Compose service were running.  It starts Docker Desktop and the stack as
+    needed.  If no study is launched, a finally block restores that exact state.
+    If STEP 6 launches the detached study, cleanup is handed off through a
+    durable lifecycle state file and occurs after the 20-60h study finishes.
+
   Flow:
     STEP 0  Alpaca health check (scripts/alpaca_health_check.py, SIP feed). DOWN ->
             wait 1h and retry up to -AlpacaMaxRetries; AUTH/config error -> abort.
@@ -55,11 +62,11 @@
 
 .NOTES
   REGISTRATION (mandatory shape -- Docker Desktop is per-user, so the task MUST
-  run as the interactive user with Docker Desktop running; SYSTEM or
-  'run whether logged on or not' has NO container and the first `docker exec`
-  fails). Register with Register-ScheduledTask as user 'trevo', logged-on
-  (Interactive) -- see the footer of this file for the exact command. The host
-  must be logged on (Docker Desktop running) at Friday 18:30 MT for it to run.
+  run as the interactive user; SYSTEM or 'run whether logged on or not' cannot
+  launch/use the user's Docker Desktop engine). Docker Desktop itself and the
+  Quants Lab stack may be off when the task fires: this script starts them and
+  later restores their original state. Register with Register-ScheduledTask as
+  user 'trevo', logged-on (Interactive) -- see the footer for the exact command.
 
   Live trading on the host is unaffected (this only touches the quants-lab lake +
   matrix store in the ql-jupyter container).
@@ -76,22 +83,51 @@ param(
     [string] $HaltsStart       = "2023-09-01",   # full-history halt re-fetch window start (-> weekly_data_refresh.ps1)
     [string] $CorpActionsStart = "2023-09-01",   # full-history corp-actions re-fetch window start (2026-06-23: pushed 2025-08-01 -> 2023-09-01 to match the deeper minute/daily backfill floor; CA drives survivorship over the new fold windows)
     [string] $Container        = "ql-jupyter",
+    [int]    $DockerDesktopStartTimeoutSec = 300,
+    [int]    $DockerDesktopStopTimeoutSec  = 180,
+    [int]    $ComposeStartTimeoutSec       = 600,
+    [int]    $LifecycleHandoffTimeoutSec   = 120,
     [switch] $DryRun
 )
 
 $ErrorActionPreference = "Stop"
+
+# PowerShell 7+ REQUIRED (the scheduled task uses pwsh). Under Windows PowerShell 5.1 the STEP 4
+# rebuild's `docker exec ... bash -lc <heredoc>` is mangled by 5.1's native-argument quoting and
+# SILENTLY NO-OPS while returning success (2026-07-18 incident: a hand-run under powershell.exe
+# refreshed the lake fine but the "rebuild" built nothing, then falsely cleared MATRICES_STALE.flag;
+# only the STEP 5 readiness gate stopped a degraded study from launching). Abort BEFORE the ~9h
+# refresh so a hand-run can't half-complete.
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    Write-Error "scheduled_weekly_refresh.ps1 requires PowerShell 7+ (pwsh). Under Windows PowerShell $($PSVersionTable.PSVersion) the in-container scan-matrix rebuild silently no-ops. Re-run with:  pwsh -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+    exit 1
+}
+
 $Python    = "/opt/conda/envs/quants-lab/bin/python"
 $repo      = $PSScriptRoot
 $ts        = Get-Date -Format "yyyyMMdd_HHmmss"
 $hostLog   = Join-Path $repo "scheduled_weekly_refresh_$ts.log"
 $staleFlag = Join-Path $repo "MATRICES_STALE.flag"
 $readyFlag = Join-Path $repo "NB10_NOT_READY.flag"
+$composeFile = Join-Path $repo "quantslab_desktop_compose.yaml"
+$lifecycleScript = Join-Path $repo "scripts\windows_docker_lifecycle.ps1"
+$lifecycleStatePath = Join-Path $repo "WEEKLY_DOCKER_LIFECYCLE.json"
+$studyTask = "bowaka_v2 weekly study run"
+$dockerCleanupHandedOff = $false
+$dockerCleanupSuppressed = $false
 
 function Log([string]$m) {
     $line = "[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $m
     Write-Host $line
     Add-Content -LiteralPath $hostLog -Value $line
 }
+
+if (-not (Test-Path -LiteralPath $lifecycleScript)) {
+    Log "FATAL: Docker lifecycle helper is missing: $lifecycleScript"
+    exit 1
+}
+. $lifecycleScript
+$dockerLogger = { param([string]$message) Log $message }
 
 # Run the study guard. Returns Idle=$true ONLY on a clean rc==1 + '-> IDLE'
 # sentinel; every other outcome (ACTIVE rc==0, docker/script/OOM failure -> any
@@ -105,22 +141,57 @@ function Test-StudyIdle {
 
 Log "=== scheduled_weekly_refresh start (DryRun=$DryRun LookbackDays=$LookbackDays Rpm=$Rpm HaltsStart=$HaltsStart CorpActionsStart=$CorpActionsStart) ==="
 
-# Escalate if a prior run left matrices stale (visible, not silent).
-if (Test-Path -LiteralPath $staleFlag) {
-    $age = [int]((Get-Date) - (Get-Item -LiteralPath $staleFlag).LastWriteTime).TotalHours
-    Log "WARNING: MATRICES_STALE.flag present (${age}h old) -- a prior run refreshed the lake but did NOT rebuild matrices. They are stale until a rebuild succeeds."
-}
-if (Test-Path -LiteralPath $readyFlag) {
-    $age = [int]((Get-Date) - (Get-Item -LiteralPath $readyFlag).LastWriteTime).TotalHours
-    Log "WARNING: NB10_NOT_READY.flag present (${age}h old) -- the last readiness check found a launch gate that would refuse notebook 10 (see the flag file). This run re-checks at STEP 5."
-}
+try {
+    # A prior hard kill can leave a lifecycle transaction behind.  Never tear
+    # down an environment still owned by a running detached study; otherwise,
+    # restore the abandoned transaction before capturing a new baseline.
+    $existingLifecycle = Read-WeeklyDockerLifecycleState -StatePath $lifecycleStatePath
+    if ($null -ne $existingLifecycle) {
+        $studyTaskState = (Get-ScheduledTask -TaskName $studyTask -ErrorAction SilentlyContinue).State
+        $ownerStillRunning = $false
+        if ($existingLifecycle.owner_pid -and ([int]$existingLifecycle.owner_pid -ne $PID)) {
+            $ownerStillRunning = $null -ne (Get-Process -Id ([int]$existingLifecycle.owner_pid) -ErrorAction SilentlyContinue)
+        }
+        if (($existingLifecycle.cleanup_owner -eq "study") -and
+            (($studyTaskState -eq "Running") -or $ownerStillRunning)) {
+            Log "Existing lifecycle run $($existingLifecycle.run_id) is owned by the running weekly study -- deferring this refresh without touching Docker."
+            exit 0
+        }
 
-# --- container up? ---------------------------------------------------------
-$running = docker ps --filter "name=$Container" --filter "status=running" --format "{{.Names}}"
-if ($running -ne $Container) {
-    Log "FATAL: container '$Container' not running (is Docker Desktop up + are you logged on?). Aborting -- next week re-covers."
-    exit 1
-}
+        if ($ownerStillRunning) {
+            $dockerCleanupSuppressed = $true
+            Log "FATAL: lifecycle run $($existingLifecycle.run_id) is still owned by process $($existingLifecycle.owner_pid); refusing a concurrent Docker mutation."
+            exit 1
+        }
+
+        Log "Recovering abandoned Docker lifecycle run $($existingLifecycle.run_id) (phase=$($existingLifecycle.phase), owner=$($existingLifecycle.cleanup_owner))."
+        Restore-WeeklyDockerLifecycle `
+            -StatePath $lifecycleStatePath `
+            -DesktopStartTimeoutSeconds $DockerDesktopStartTimeoutSec `
+            -DesktopStopTimeoutSeconds $DockerDesktopStopTimeoutSec `
+            -ComposeStartTimeoutSeconds $ComposeStartTimeoutSec `
+            -Logger $dockerLogger
+    }
+
+    $null = Initialize-WeeklyDockerLifecycle `
+        -RepoRoot $repo `
+        -ComposeFile $composeFile `
+        -StatePath $lifecycleStatePath `
+        -CleanupOwner "wrapper" `
+        -JupyterContainer $Container `
+        -DesktopStartTimeoutSeconds $DockerDesktopStartTimeoutSec `
+        -ComposeStartTimeoutSeconds $ComposeStartTimeoutSec `
+        -Logger $dockerLogger
+
+    # Escalate if a prior run left matrices stale (visible, not silent).
+    if (Test-Path -LiteralPath $staleFlag) {
+        $age = [int]((Get-Date) - (Get-Item -LiteralPath $staleFlag).LastWriteTime).TotalHours
+        Log "WARNING: MATRICES_STALE.flag present (${age}h old) -- a prior run refreshed the lake but did NOT rebuild matrices. They are stale until a rebuild succeeds."
+    }
+    if (Test-Path -LiteralPath $readyFlag) {
+        $age = [int]((Get-Date) - (Get-Item -LiteralPath $readyFlag).LastWriteTime).TotalHours
+        Log "WARNING: NB10_NOT_READY.flag present (${age}h old) -- the last readiness check found a launch gate that would refuse notebook 10 (see the flag file). This run re-checks at STEP 5."
+    }
 
 # --- STEP 0: Alpaca health check + hourly retry ----------------------------
 $alpacaCmd = "cd /quants-lab && PYTHONPATH=research_notebooks/bowaka_common/src $Python scripts/alpaca_health_check.py"
@@ -244,14 +315,39 @@ if ($readyRc -eq 0) {
 # the run ends. It must be its own scheduled task: this wrapper's
 # ExecutionTimeLimit kills its whole process tree at expiry, and the study
 # needs 20-60h (both tasks now carry a 100h limit).
-$studyTask = "bowaka_v2 weekly study run"
 if ($readyRc -eq 0) {
     if (Get-ScheduledTask -TaskName $studyTask -ErrorAction SilentlyContinue) {
         try {
+            $handoffState = Set-WeeklyDockerLifecycleHandoffPending `
+                -StatePath $lifecycleStatePath `
+                -Logger $dockerLogger
             Start-ScheduledTask -TaskName $studyTask
-            Log "STEP 6: launched '$studyTask' (detached; log: run_weekly_study_<ts>.log; executed notebook lands in research_notebooks/bowaka_v2_lab/notebooks/runs/)."
+            Log "STEP 6: start requested for '$studyTask'; waiting up to ${LifecycleHandoffTimeoutSec}s for explicit Docker-cleanup ownership claim."
+            if (Wait-WeeklyDockerLifecycleClaim `
+                    -StatePath $lifecycleStatePath `
+                    -RunId $handoffState.run_id `
+                    -TimeoutSeconds $LifecycleHandoffTimeoutSec) {
+                $dockerCleanupHandedOff = $true
+                Log "STEP 6: detached study claimed Docker cleanup ownership (log: run_weekly_study_<ts>.log; executed notebook lands in research_notebooks/bowaka_v2_lab/notebooks/runs/)."
+            } else {
+                $lateState = Read-WeeklyDockerLifecycleState -StatePath $lifecycleStatePath
+                if (($null -ne $lateState) -and ($lateState.cleanup_owner -eq "study")) {
+                    # The claim landed at the timeout boundary.  Ownership in
+                    # the durable state file wins; never stop its workload.
+                    $dockerCleanupHandedOff = $true
+                    Log "STEP 6: detached study claim arrived at the handoff timeout boundary; study retains Docker cleanup ownership."
+                } else {
+                    # Prevent a genuinely late task from claiming the
+                    # environment after restoration has begun.
+                    $task = Get-ScheduledTask -TaskName $studyTask -ErrorAction SilentlyContinue
+                    if ($task.State -eq "Running") {
+                        Stop-ScheduledTask -TaskName $studyTask -ErrorAction SilentlyContinue
+                    }
+                    Log "WARNING: '$studyTask' did not claim Docker cleanup within ${LifecycleHandoffTimeoutSec}s; stopped any unclaimed task instance. Wrapper retains cleanup ownership."
+                }
+            }
         } catch {
-            Log "WARNING: could not start '$studyTask': $($_.Exception.Message) -- run it by hand: Start-ScheduledTask -TaskName '$studyTask'"
+            Log "WARNING: could not start/hand off to '$studyTask': $($_.Exception.Message). Wrapper retains Docker cleanup ownership."
         }
     } else {
         Log "WARNING: scheduled task '$studyTask' is NOT registered -- weekly study NOT launched. Register it (see the footer of run_weekly_study.ps1)."
@@ -262,12 +358,33 @@ if ($readyRc -eq 0) {
 
 Log "=== scheduled_weekly_refresh DONE -- lake refreshed + matrices rebuilt ==="
 exit 0
+} finally {
+    if (-not $dockerCleanupHandedOff -and -not $dockerCleanupSuppressed -and (Test-Path -LiteralPath $lifecycleStatePath)) {
+        $finalState = Read-WeeklyDockerLifecycleState -StatePath $lifecycleStatePath
+        if (($null -ne $finalState) -and ($finalState.cleanup_owner -eq "study")) {
+            Log "Docker cleanup is owned by the detached study; wrapper will not restore it."
+        } else {
+            try {
+                Restore-WeeklyDockerLifecycle `
+                    -StatePath $lifecycleStatePath `
+                    -DesktopStartTimeoutSeconds $DockerDesktopStartTimeoutSec `
+                    -DesktopStopTimeoutSeconds $DockerDesktopStopTimeoutSec `
+                    -ComposeStartTimeoutSeconds $ComposeStartTimeoutSec `
+                    -Logger $dockerLogger
+            } catch {
+                Log "FATAL: Docker lifecycle restoration failed: $($_.Exception.Message). State retained at $lifecycleStatePath for recovery on the next run."
+                throw
+            }
+        }
+    }
+}
 
 # ---------------------------------------------------------------------------
 # REGISTER the weekly task (Friday 18:30 Mountain Time). MUST run as the
-# interactive user 'trevo' with Docker Desktop running -- do NOT use SYSTEM or
-# 'run whether user is logged on or not' (no Docker engine in that session, so
-# every `docker exec` fails). Register via the ScheduledTasks module (avoids
+# interactive user 'trevo' -- do NOT use SYSTEM or 'run whether user is logged
+# on or not' (that session cannot launch/use the user's Docker Desktop engine).
+# Docker Desktop may be off at trigger time; the script starts and restores it.
+# Register via the ScheduledTasks module (avoids
 # schtasks /TR quoting issues + pins the pwsh path + sets a 100h time limit --
 # the old 8h limit KILLED the 2026-07-10 run mid-refresh, a ~9h week, before
 # the matrix rebuild / readiness / study-launch steps could run):
