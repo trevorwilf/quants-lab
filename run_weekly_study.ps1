@@ -75,10 +75,129 @@ function Log([string]$m) {
     Add-Content -LiteralPath $hostLog -Value $line
 }
 
+# Project Health reporting is deliberately producer-side. It writes only to a
+# local outbox; a separate bounded forwarder handles network delivery. A
+# reporting failure never changes this study's exit code or lifecycle cleanup.
+$phdPublisher = "E:\ai_agents\project-health-dashboard\producer-kit\integrations\windows\Publish-ProjectHealthTaskEvent.ps1"
+$phdOutbox = "E:\ai_agents\project-health-dashboard\runtime\producer\outbox"
+$phdStartedAt = [DateTimeOffset]::UtcNow
+$phdRunId = "bowaka-study-$($phdStartedAt.ToString('yyyyMMddTHHmmssZ'))-$([Guid]::NewGuid().ToString('N').Substring(0, 12))"
+$phdOutcome = "failure"
+$phdSummary = "Bowaka weekly long study ended without a verified terminal result."
+$phdProgressJob = $null
+$phdCleanupException = $null
+
+function Publish-ProjectHealthSafely([hashtable]$Event) {
+    try {
+        & $phdPublisher @Event | Out-Null
+    } catch {
+        Write-Warning "Project Health reporting failed; the Bowaka study is unchanged: $($_.Exception.Message)"
+    }
+}
+
+function Complete-ProjectHealthReporting {
+    if ($null -ne $phdProgressJob) {
+        Stop-Job -Job $phdProgressJob -ErrorAction SilentlyContinue
+        Remove-Job -Job $phdProgressJob -Force -ErrorAction SilentlyContinue
+    }
+
+    $terminal = @{
+        Profile = "bowaka-long-study"
+        RunId = $phdRunId
+        EventType = "completed"
+        Sequence = 2147483647
+        Summary = $phdSummary
+        OutDir = $phdOutbox
+    }
+    switch ($phdOutcome) {
+        "success" {
+            $terminal.SchedulerState = "COMPLETED"
+            $terminal.DomainOutcome = "HEALTHY"
+            $terminal.Validity = "VALID"
+            $terminal.Coverage = "COMPLETE"
+            $terminal.Severity = "INFO"
+        }
+        "skipped" {
+            $terminal.SchedulerState = "SKIPPED"
+            $terminal.DomainOutcome = "NOT_APPLICABLE"
+            $terminal.Validity = "VALID"
+            $terminal.Coverage = "NONE"
+            $terminal.Severity = "INFO"
+        }
+        "dry-run" {
+            $terminal.SchedulerState = "SKIPPED"
+            $terminal.DomainOutcome = "NOT_APPLICABLE"
+            $terminal.Validity = "VALID"
+            $terminal.Coverage = "PARTIAL"
+            $terminal.Severity = "INFO"
+        }
+        default {
+            $terminal.SchedulerState = "FAILED"
+            $terminal.DomainOutcome = "UNKNOWN"
+            $terminal.Validity = "UNKNOWN"
+            $terminal.Coverage = "PARTIAL"
+            $terminal.Severity = "CRITICAL"
+            $terminal.ActionRequired = $true
+            $terminal.DedupKey = "bowaka:long-study:execution-or-result-failure"
+            $terminal.EvidenceRefs = @("bowaka weekly study latest log")
+        }
+    }
+    Publish-ProjectHealthSafely $terminal
+}
+
+Publish-ProjectHealthSafely @{
+    Profile = "bowaka-long-study"
+    RunId = $phdRunId
+    EventType = "started"
+    Sequence = 0
+    SchedulerState = "RUNNING"
+    DomainOutcome = "UNKNOWN"
+    Validity = "VALID"
+    Coverage = "NONE"
+    Severity = "INFO"
+    Summary = "Bowaka weekly long study started."
+    OutDir = $phdOutbox
+}
+
+try {
+    $phdProgressJob = Start-Job -ScriptBlock {
+        param($Publisher, $Outbox, $RunId, $StartedAt)
+        $sequence = 0
+        while ($true) {
+            Start-Sleep -Seconds 900
+            $sequence += 1
+            $elapsedMinutes = [int][Math]::Floor(([DateTimeOffset]::UtcNow - [DateTimeOffset]$StartedAt).TotalMinutes)
+            try {
+                & $Publisher `
+                    -Profile bowaka-long-study `
+                    -RunId $RunId `
+                    -EventType progress `
+                    -Sequence $sequence `
+                    -SchedulerState RUNNING `
+                    -DomainOutcome UNKNOWN `
+                    -Validity VALID `
+                    -Coverage PARTIAL `
+                    -Severity INFO `
+                    -Summary "Bowaka weekly long study is still running after $elapsedMinutes minute(s)." `
+                    -Progress @{ current = $elapsedMinutes; unit = "elapsed minutes"; message = "The original study process is still running." } `
+                    -OutDir $Outbox | Out-Null
+            } catch {
+                # Delivery remains decoupled; a later terminal event and the
+                # producer outbox make reporting failure visible without
+                # changing the study.
+            }
+        }
+    } -ArgumentList $phdPublisher, $phdOutbox, $phdRunId, $phdStartedAt.ToString("o")
+} catch {
+    Write-Warning "Could not start the Project Health progress reporter; the Bowaka study will continue unchanged: $($_.Exception.Message)"
+}
+
 Log "=== run_weekly_study start (DryRun=$DryRun) ==="
 
 if (-not (Test-Path -LiteralPath $lifecycleScript)) {
     Log "FATAL: Docker lifecycle helper is missing: $lifecycleScript"
+    $phdSummary = "Bowaka weekly long study could not start because its Docker lifecycle helper was missing."
+    Complete-ProjectHealthReporting
     exit 1
 }
 . $lifecycleScript
@@ -101,6 +220,7 @@ try {
             if ($ownerStillRunning) {
                 $dockerCleanupSuppressed = $true
                 Log "FATAL: Docker lifecycle run $($existingLifecycle.run_id) is already owned by live process $($existingLifecycle.owner_pid); refusing a concurrent study."
+                $phdSummary = "Bowaka weekly long study refused to start because a live process already owned Docker lifecycle cleanup."
                 exit 1
             }
             Log "Recovering abandoned Docker lifecycle run $($existingLifecycle.run_id) before this manual/unclaimed study starts."
@@ -128,6 +248,7 @@ try {
 $running = docker ps --filter "name=$Container" --filter "status=running" --format "{{.Names}}"
 if ($running -ne $Container) {
     Log "FATAL: container '$Container' not running -- study not launched."
+    $phdSummary = "Bowaka weekly long study could not start because its required container was not running."
     exit 1
 }
 
@@ -140,6 +261,8 @@ $ErrorActionPreference = $prevEAP
 Log "Study guard: rc=$guardRc | $guardOut"
 if (-not (($guardRc -eq 1) -and ($guardOut -match '-> IDLE'))) {
     Log "A study/sweep is already active (or the guard is inconclusive) -- NOT launching another. xmrig untouched."
+    $phdOutcome = "skipped"
+    $phdSummary = "Bowaka weekly long study was not launched because another study was active or the concurrency guard was inconclusive."
     exit 0
 }
 
@@ -153,6 +276,7 @@ $readyOut -split "`n" | ForEach-Object { Log ("  " + $_.Trim()) }
 if ($readyRc -ne 0) {
     Set-Content -LiteralPath $failFlag -Value "run_weekly_study $ts aborted: notebook-10 readiness gate FAILED (rc=$readyRc) -- see run_weekly_study_$ts.log. xmrig untouched; no study launched."
     Log "NOT READY -- study not launched, xmrig untouched. Wrote $failFlag."
+    $phdSummary = "Bowaka weekly long study failed its readiness gate and was not launched."
     exit 1
 }
 
@@ -166,6 +290,8 @@ if ($DryRun) {
     Log "(DryRun) Would $(if ($xmrigWasRunning) {'stop xmrig, '} )launch papermill:"
     Log "(DryRun)   $nbIn -> $nbOut (kernel python3, notebook defaults: 5000 trials + Top-N sweep)"
     Log "=== run_weekly_study end (DryRun) ==="
+    $phdOutcome = "dry-run"
+    $phdSummary = "Bowaka weekly long study dry run completed without launching the workload."
     exit 0
 }
 
@@ -175,12 +301,14 @@ if ($xmrigWasRunning) {
     } catch {
         Set-Content -LiteralPath $failFlag -Value "run_weekly_study $ts aborted: could not stop xmrig ($($_.Exception.Message)) -- is the task running elevated (RunLevel Highest)? No study launched."
         Log "FATAL: could not stop xmrig: $($_.Exception.Message) -- aborting (a study racing the miner ~doubles runtime). Wrote $failFlag."
+        $phdSummary = "Bowaka weekly long study could not safely stop the competing miner and was not launched."
         exit 1
     }
     Start-Sleep -Seconds 5
     if (Get-Process -Name $procName -ErrorAction SilentlyContinue) {
         Set-Content -LiteralPath $failFlag -Value "run_weekly_study $ts aborted: xmrig survived Stop-Process. No study launched."
         Log "FATAL: xmrig still running after Stop-Process -- aborting. Wrote $failFlag."
+        $phdSummary = "Bowaka weekly long study aborted because the competing miner remained active."
         exit 1
     }
     Log "xmrig stopped."
@@ -227,11 +355,14 @@ try {
 if ($code -ne 0) {
     Set-Content -LiteralPath $failFlag -Value "Weekly notebook-10 study FAILED $ts (papermill exit $code). Executed-so-far notebook: $nbOutRel ; log: run_weekly_study_$ts.log"
     Log "FATAL: papermill exited $code -- wrote $failFlag. The partially-executed notebook (with the error cell) is at $nbOutRel."
+    $phdSummary = "Bowaka weekly long study workload failed; owner review is required."
     exit $code
 }
 if (Test-Path -LiteralPath $failFlag) { Remove-Item -LiteralPath $failFlag -Force; Log "Cleared $failFlag." }
 Log "Weekly study COMPLETE. Executed notebook: $nbOutRel (open it in Jupyter for full cell outputs)."
 Log "=== run_weekly_study workload DONE -- restoring Docker lifecycle ==="
+$phdOutcome = "success"
+$phdSummary = "Bowaka weekly long study completed and restored its prior workload state."
 exit 0
 } finally {
     if (-not $dockerCleanupSuppressed -and (Test-Path -LiteralPath $lifecycleStatePath)) {
@@ -249,12 +380,16 @@ exit 0
                 Log "=== run_weekly_study DONE -- Docker state restored ==="
             } catch {
                 Log "FATAL: Docker lifecycle restoration failed: $($_.Exception.Message). State retained at $lifecycleStatePath for recovery on the next run."
-                throw
+                $phdOutcome = "failure"
+                $phdSummary = "Bowaka weekly long study ended with a Docker lifecycle restoration failure; owner review is required."
+                $phdCleanupException = $_.Exception
             }
         } else {
             Log "Docker lifecycle state is not owned by this study process; leaving it untouched."
         }
     }
+    Complete-ProjectHealthReporting
+    if ($null -ne $phdCleanupException) { throw $phdCleanupException }
 }
 
 # ------------------------------------------------------------------------------
