@@ -8,7 +8,10 @@ URL from ``OPTUNA_STORAGE`` (or an explicit
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
+from pathlib import Path
+import uuid
 
 import pytest
 
@@ -29,7 +32,8 @@ def _pg_url() -> str | None:
     os.environ.get("BOWAKA_TEST_POSTGRES") != "1" or _pg_url() is None,
     reason="BOWAKA_TEST_POSTGRES != 1 or no PostgreSQL URL configured",
 )
-def test_parallel_smoke_two_workers(tmp_path, lab_root):
+@pytest.mark.parametrize("shared_preparation", [False, True])
+def test_parallel_smoke_two_workers(tmp_path, lab_root, shared_preparation):
     """4 trials × 2 workers must complete and produce 4 trials in storage."""
     import yaml
 
@@ -50,8 +54,20 @@ def test_parallel_smoke_two_workers(tmp_path, lab_root):
     raw["optuna"]["storage"] = _pg_url()
     raw["optuna"]["objective_artifact_mode"] = "objective_minimal"
     raw["optuna"]["parallel"] = {"strict_parallel": True}
+    raw["optuna"]["study_name_suffix"] = "release_spawn_" + uuid.uuid4().hex
+    raw["optuna"].setdefault("acceleration", {})["shared_fold_preparation"] = {
+        "enabled": shared_preparation,
+    }
     cfg_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
 
     result = run_walkforward_study(cfg_path, allow_smoke=True)
     assert result["status"] == "ok"
-    assert result["n_trials_completed"] >= 4
+    assert result["n_trials_completed"] == 4
+    profile = json.loads(Path(result["phase_profile_path"]).read_text())
+    workers = profile["worker_profiles"]
+    assert len(workers) == 2
+    assert all(w["error"] is None and w["rss_peak_gib"] > 0 for w in workers)
+    assert all(w["profile_counters"]["worker_context_build_seconds"] > 0 for w in workers)
+    assert sum(w["n_completed"] for w in workers) == 4
+    if shared_preparation:
+        assert profile["phase_seconds"]["shared_fold_preparation"] > 0

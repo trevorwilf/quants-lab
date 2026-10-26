@@ -23,6 +23,14 @@ Completed:
   winners are fallback rankings, not promotion-ready trading strategies.
 - Non-Numba unit/parity/selected offline integration suite:
   1791 passed, 1 skipped, 3 deselected, 14 warnings in 213.65 seconds.
+- Additional offline holdout/cache/matrix integration tests:
+  23 passed, 2 skipped, 4 deselected, 8 warnings in 84.02 seconds.
+- Real PostgreSQL/two-spawned-worker tests with shared preparation off and
+  on, plus sampler/telemetry regressions: 10 passed in 37.17 seconds.
+  This exposed and fixed an existing telemetry overcount (4 actual trials
+  reported as 8): worker counts now observe only local outcome callbacks.
+  Trial allocation, sampler seeds/settings and scheduling remain unchanged.
+  The test database was ephemeral, synthetic-only and network-isolated.
 - Warm benchmark fixture / replay comparator checks: 4 passed. The fixture
   is identity/checksum checked and every substituted preparation function
   is restored before any backtest is timed. Full end-to-end fidelity replays

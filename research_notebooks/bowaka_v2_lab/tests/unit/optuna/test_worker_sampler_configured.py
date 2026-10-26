@@ -107,4 +107,35 @@ def test_worker_entrypoint_passes_malloc_trim_callback():
     from bowaka_v2_lab.optuna import parallel
 
     src = inspect.getsource(parallel._worker_entrypoint)
-    assert "callbacks=[make_malloc_trim_callback()]" in src
+    assert "callbacks=[make_malloc_trim_callback(), _record_outcome]" in src
+
+
+def test_worker_telemetry_counts_only_local_callbacks(monkeypatch):
+    import queue
+    from types import SimpleNamespace
+    import optuna
+    from bowaka_v2_lab.optuna import parallel
+
+    states = optuna.trial.TrialState
+    class Study:
+        def get_trials(self, **kwargs):
+            raise AssertionError("Shared-study counts include other workers")
+
+        def optimize(self, objective, *, n_trials, n_jobs, callbacks):
+            assert n_trials == 3 and n_jobs == 1
+            for number, state in enumerate((states.COMPLETE, states.PRUNED, states.COMPLETE)):
+                trial = SimpleNamespace(number=number, state=state)
+                assert objective(trial) == 123.0
+                for callback in callbacks:
+                    callback(self, trial)
+
+    monkeypatch.setattr(optuna, "load_study", lambda **kwargs: Study())
+    monkeypatch.setattr(parallel, "_import_dotted", lambda name: lambda **kwargs: lambda trial: 123.0)
+    spec = parallel.WorkerSpec(worker_id=0, n_trials=3, storage_url="test", study_name="test",
+                               sampler_seed=42, n_startup_trials=25,
+                               objective_factory_dotted="test:factory", factory_kwargs={})
+    results = queue.Queue()
+    parallel._worker_entrypoint(spec, results)
+    result = results.get_nowait()
+    assert result.error is None
+    assert (result.n_completed, result.n_pruned, result.n_failed) == (2, 1, 0)

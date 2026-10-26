@@ -184,22 +184,18 @@ def _worker_entrypoint(spec: WorkerSpec, q: "_mp.Queue") -> None:
         )
         factory = _import_dotted(spec.objective_factory_dotted)
         objective = factory(**spec.factory_kwargs)
-        before_complete = sum(
-            1 for t in study.get_trials(deepcopy=False)
-            if t.state == optuna.trial.TrialState.COMPLETE
-        )
-        before_pruned = sum(
-            1 for t in study.get_trials(deepcopy=False)
-            if t.state == optuna.trial.TrialState.PRUNED
-        )
-        before_failed = sum(
-            1 for t in study.get_trials(deepcopy=False)
-            if t.state == optuna.trial.TrialState.FAIL
-        )
+        # A shared-study before/after delta includes other workers' trials.
+        # Observe only callbacks from this worker; never alter the objective,
+        # sampler, allocation or completion state in storage.
+        completed_here = dict.fromkeys(optuna.trial.TrialState, 0)
+
+        def _record_outcome(_study, trial):
+            completed_here[trial.state] += 1
+
         try:
             study.optimize(
                 objective, n_trials=spec.n_trials, n_jobs=1,
-                callbacks=[make_malloc_trim_callback()],  # c10 — bound RSS climb
+                callbacks=[make_malloc_trim_callback(), _record_outcome],
             )
         except Exception as opt_exc:  # noqa: BLE001 — reported back to dispatcher
             q.put(WorkerResult(
@@ -209,23 +205,11 @@ def _worker_entrypoint(spec: WorkerSpec, q: "_mp.Queue") -> None:
                 elapsed_seconds=time.monotonic() - start_at,
             ))
             return
-        after_complete = sum(
-            1 for t in study.get_trials(deepcopy=False)
-            if t.state == optuna.trial.TrialState.COMPLETE
-        )
-        after_pruned = sum(
-            1 for t in study.get_trials(deepcopy=False)
-            if t.state == optuna.trial.TrialState.PRUNED
-        )
-        after_failed = sum(
-            1 for t in study.get_trials(deepcopy=False)
-            if t.state == optuna.trial.TrialState.FAIL
-        )
         q.put(WorkerResult(
             worker_id=spec.worker_id,
-            n_completed=after_complete - before_complete,
-            n_pruned=after_pruned - before_pruned,
-            n_failed=after_failed - before_failed,
+            n_completed=completed_here[optuna.trial.TrialState.COMPLETE],
+            n_pruned=completed_here[optuna.trial.TrialState.PRUNED],
+            n_failed=completed_here[optuna.trial.TrialState.FAIL],
             error=None,
             elapsed_seconds=time.monotonic() - start_at,
             **_worker_profile(),
