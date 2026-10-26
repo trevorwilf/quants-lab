@@ -36,6 +36,7 @@ import statistics
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 _LAB_ROOT = Path(__file__).resolve().parents[1]
@@ -80,7 +81,9 @@ def _write_legacy_variant(config_path: Path, tmp_dir: Path) -> Path:
     """A copy of ``config_path`` with the scan-matrix runtime disabled."""
     import yaml
 
-    raw = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+    from bowaka_v2_lab.config import load_config
+    raw = copy.deepcopy(load_config(config_path))
+    raw.pop("_source_path", None)
     sm = ((raw.get("optuna") or {}).get("acceleration") or {}).get("scan_matrix")
     if isinstance(sm, dict):
         sm["enabled"] = False
@@ -105,25 +108,42 @@ def _run_and_profile(config_path: Path, *, n_trials: int, allow_smoke: bool,
     from bowaka_v2_lab.config.paths import BowakaV2Paths
     from bowaka_v2_lab.optuna.walkforward_runner import run_walkforward_study
 
-    cfg = load_config(config_path)
+    import yaml
+    cfg = copy.deepcopy(load_config(config_path))
+    cfg.pop("_source_path", None)
     paths = BowakaV2Paths.from_config(cfg, repo_root=_LAB_ROOT.parents[1])
-    artifact_root = Path(paths.artifact_root)
+    # A benchmark must never resume a production study or count old trials as
+    # new throughput. A fresh suffix and artifact directory isolate every pass.
+    suffix = f"benchmark_{label}_{uuid.uuid4().hex}"
+    cfg.setdefault("optuna", {})["study_name_suffix"] = suffix
+    artifact_root = Path(paths.artifact_root) / "benchmarks" / suffix
+    cfg.setdefault("paths", {})["artifact_root"] = str(artifact_root)
     n_jobs = int((cfg.get("optuna") or {}).get("n_jobs", 1))
 
     print(f"[{label}] running {n_trials}-trial study against {config_path.name} ...",
           flush=True)
     t0 = time.monotonic()
-    result = run_walkforward_study(
-        config_path, n_trials=n_trials, allow_smoke=allow_smoke,
-    )
+    with tempfile.TemporaryDirectory(prefix="bowaka_benchmark_") as directory:
+        isolated = Path(directory) / "resolved.yml"
+        isolated.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        result = run_walkforward_study(
+            isolated, n_trials=n_trials, allow_smoke=allow_smoke,
+        )
     wall = time.monotonic() - t0
-    n_done = int(result.get("n_trials_completed", n_trials) or n_trials)
+    n_done = int(result.get("n_trials_completed", 0) or 0)
+    if result.get("status") != "ok" or n_done <= 0:
+        raise RuntimeError("Benchmark did not successfully complete trials; refusing a throughput projection")
 
-    prof_path = _newest_phase_profile(artifact_root)
-    profile = json.loads(prof_path.read_text(encoding="utf-8")) if prof_path else {}
+    # Never accidentally use another study's (or an older run's) profile.
+    prof_path = Path(result["phase_profile_path"]) if result.get("phase_profile_path") else (
+        artifact_root / "optuna" / f"{result.get('study_name', '')}__phase_profile.json"
+    )
+    profile = json.loads(prof_path.read_text(encoding="utf-8")) if prof_path.is_file() else {}
     phase_seconds = profile.get("phase_seconds", {})
-    counters = profile.get("counters", {})
-    rss_gib = (profile.get("memory") or {}).get("rss_peak_gib")
+    counters = dict(profile.get("counters", {}))
+    for key, value in profile.get("worker_counters", {}).items():
+        counters[key] = counters.get(key, 0) + value
+    rss_gib = (profile.get("memory") or {}).get("process_tree_rss_peak_gib")
 
     optimize_s = float(phase_seconds.get("optuna_optimize", wall) or wall)
     per_trial = optimize_s / max(1, n_done)
@@ -144,10 +164,10 @@ def _print_metrics(m: dict, *, target_trials: int) -> None:
     print(f"  status               : {m['status']}")
     print(f"  trials completed     : {m['n_trials_completed']}")
     print(f"  wall-clock total     : {m['wall_seconds']:.1f}s")
-    print(f"  per-trial (optimize) : {m['per_trial_seconds']:.1f}s "
+    print(f"  wall seconds/completion: {m['per_trial_seconds']:.1f}s "
           f"(<=3min target = {TARGET_SECONDS_PER_TRIAL:.0f}s)")
     if m.get("rss_peak_gib") is not None:
-        print(f"  peak RSS             : {m['rss_peak_gib']:.2f} GiB")
+        print(f"  sampled tree RSS peak: {m['rss_peak_gib']:.2f} GiB (shared pages counted per process)")
     print(f"  scanner_symbols_seen : {m['scanner_symbols_seen']} "
           "(legacy per-symbol scan work; ~0 when matrix active)")
     print(f"  matrix_scans_evaluated: {m['matrix_scans_evaluated']} "
@@ -158,7 +178,9 @@ def _print_metrics(m: dict, *, target_trials: int) -> None:
         for k in sorted(ph, key=lambda k: -float(ph[k] or 0.0)):
             print(f"      {k:<28} {float(ph[k] or 0.0):8.1f}s")
     n_jobs = max(1, int(m["n_jobs"]))
-    proj = target_trials * m["per_trial_seconds"] / n_jobs
+    # optimize/n_completed already includes observed parallel throughput.
+    # Dividing by n_jobs again understates the budget by that factor.
+    proj = target_trials * m["per_trial_seconds"]
     print(f"  projected {target_trials} trials @ n_jobs={n_jobs}: "
           f"{proj/3600:.1f}h ({proj/60:.0f} min wall-clock)")
     verdict = "MET" if m["per_trial_seconds"] <= TARGET_SECONDS_PER_TRIAL else "NOT MET"

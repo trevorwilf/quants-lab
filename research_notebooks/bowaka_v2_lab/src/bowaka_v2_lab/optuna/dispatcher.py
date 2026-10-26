@@ -254,6 +254,8 @@ def run_bowaka_optimization_dispatch(
         memory_budget=budget,
     )
     n_complete = sum(r.n_completed for r in results)
+    # Telemetry only: worker allocation, seeds and scheduling remain unchanged.
+    study.set_user_attr("worker_profiles", [dict(vars(r)) for r in results])
     n_failed = sum(r.n_failed for r in results)
     log.info(
         "parallel optimize done: %d completed, %d failed across %d workers",

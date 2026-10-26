@@ -76,6 +76,10 @@ market_data:
   shared_root: /opt/market_data_cache
 optuna:
   acceleration:
+    # Prepare immutable PIT/daily/DQ inputs once, then load them in spawned workers.
+    # Worker counts, fixed trial allocation, sampler seeds and scheduling are unchanged.
+    shared_fold_preparation:
+      enabled: true
     # c1 (speedup investigation 2026-06-16) — the three per-fold DQ/IO caches.
     # With these OFF, ~93% of every trial is the data-quality rebuild (~24k
     # daily-parquet re-reads/fold). All three are parity-tested (tests/parity/
@@ -91,6 +95,8 @@ optuna:
     startup_dq_cache:
       enabled: true
     scan_matrix:
+      max_cached_sessions: 32
+      max_cached_bytes: 2147483648  # mapped bytes + metadata per fold, bounded
       allow_full_history_matrix: false
       build_if_missing: false
       dtype_policy: float64_first

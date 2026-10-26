@@ -583,6 +583,8 @@ def _run_fold_backtest(
             run_dir=run_dir,
             startup_dq_report=_cached_dq,
             scan_matrix_store=_store,
+            scan_context_by_session=getattr(ctx, "scan_context_by_session", None),
+            prepared_universe=getattr(ctx, "prepared_universe", None),
             # §10c — scope the per-fold coverage gate to the per-session PIT-eligible
             # universe (so an intended_realism fold doesn't abort on the
             # PIT-over-inclusion artifact). Derived from ``universe`` (the same
@@ -717,6 +719,8 @@ def _run_fold_backtest_objective(
             artifact_mode="objective_minimal",
             startup_dq_report=_cached_dq,
             scan_matrix_store=_store,
+            scan_context_by_session=getattr(ctx, "scan_context_by_session", None),
+            prepared_universe=getattr(ctx, "prepared_universe", None),
             # §10c — scope the per-fold coverage gate to the per-session PIT-eligible
             # universe (so an intended_realism fold doesn't abort on the
             # PIT-over-inclusion artifact). Derived from ``universe`` (the same
@@ -979,6 +983,7 @@ def make_walkforward_objective_for_worker(
     code_hash: Optional[str] = None,
     objective_artifact_mode: str = "objective_minimal",
     cached_suppliers: bool = True,
+    preparation_cache_root: Optional[str] = None,
 ) -> Callable[[Any], float]:
     """Worker-side objective factory (speedup report §6.1 / §11.3 Phase 5).
 
@@ -1038,6 +1043,7 @@ def make_walkforward_objective_for_worker(
         cfg, plan, lake_root=lake_root, feed=feed, symbols=symbols,
         paths=paths, holdout_guard=holdout_guard,
         cached_suppliers=bool(cached_suppliers),
+        preparation_cache_root=preparation_cache_root,
     )
     _worker_ctx_end = _time.perf_counter()
     from ..utils.profile_counters import (
@@ -1592,6 +1598,9 @@ class _PhaseProfile:
 
     def __init__(self) -> None:
         import time as _t
+        self.memory = None
+        self.memory_summary = {}
+        self.worker_profiles = []
         self._t = _t
         self._times: dict[str, float] = {}
         self._current: Optional[str] = None
@@ -1602,12 +1611,18 @@ class _PhaseProfile:
             self.end()
         self._current = name
         self._current_start = self._t.perf_counter()
+        if name == "optuna_optimize":
+            from ..utils.process_memory import ProcessTreeMemory
+            self.memory = ProcessTreeMemory()
 
     def end(self) -> None:
         if self._current:
             elapsed = self._t.perf_counter() - self._current_start
             self._times[self._current] = self._times.get(self._current, 0.0) + elapsed
             self._current = None
+            if self.memory is not None:
+                self.memory_summary = self.memory.finish()
+                self.memory = None
 
     def snapshot(self) -> dict[str, float]:
         if self._current:
@@ -1623,25 +1638,8 @@ def _rss_peak_gib() -> float:
     .rss`` which is a current — not peak — sample. Returns 0.0 when neither
     is available.
     """
-    import os
-    try:
-        import resource  # POSIX only
-
-        ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        # Linux: KiB; macOS: bytes. Heuristic: > 2 GiB-in-bytes (~2e9) → macOS;
-        # otherwise KiB → bytes via *1024.
-        if ru > 2_000_000_000:
-            return float(ru) / (2 ** 30)
-        return float(ru * 1024) / (2 ** 30)
-    except ImportError:
-        pass
-    try:
-        import psutil  # type: ignore
-
-        rss = psutil.Process(os.getpid()).memory_info().rss
-        return float(rss) / (2 ** 30)
-    except Exception:  # noqa: BLE001 — psutil import / probe error is non-fatal
-        return 0.0
+    from ..utils.process_memory import rss_peak_gib
+    return rss_peak_gib()
 
 
 def _write_phase_profile_json(
@@ -1671,7 +1669,12 @@ def _write_phase_profile_json(
     payload = {
         "phase_seconds": profile.snapshot(),
         "counters": dict(counters),
-        "memory": {"rss_peak_gib": _rss_peak_gib()},
+        "memory": {"rss_peak_gib": _rss_peak_gib(), "rss_peak_scope": "parent", **profile.memory_summary},
+        "worker_profiles": profile.worker_profiles,
+        "worker_counters": {
+            key: sum(w.get("profile_counters", {}).get(key, 0) for w in profile.worker_profiles)
+            for key in {k for w in profile.worker_profiles for k in w.get("profile_counters", {})}
+        },
         "config_hash": config_hash or "",
         "dataset_hash": dataset_hash or "",
         "code_hash": code_hash or "",
@@ -2476,6 +2479,11 @@ def run_walkforward_study(
         # study user_attrs (loop below) so the validity gate can read it.
         "holdout_guard_active": True,
     }
+    if dataset_hash_components is not None:
+        from ..data.lineage import data_identity_hash
+
+        study_metadata["data_identity_hash"] = data_identity_hash(dataset_hash_components)
+        study_metadata["data_identity_schema_version"] = 1
     if feed_caveat is not None:
         study_metadata["feed_caveat"] = feed_caveat
     # Audit 2026-05-29 §6.8 / Appendix E.6 — refuse to reuse a study created
@@ -2730,6 +2738,27 @@ def run_walkforward_study(
     # metadata (forensic) and the structural failure reason; the runner then
     # re-raises ``OptunaStudyInvalidError``.
     structural = structural_exceptions()
+    _preparation_owner = None
+    if (parallel_decision.mode == "process_parallel" and bool(
+        ((cfg.get("optuna") or {}).get("acceleration") or {}).get("shared_fold_preparation", {}).get("enabled", False)
+    )):
+        from .shared_preparation import save_preparation
+
+        _phase_profile.begin("shared_fold_preparation")
+        _preparation_owner = tempfile.TemporaryDirectory(prefix="bowaka_shared_folds_")
+        try:
+            prepared_contexts = build_fold_contexts(
+                cfg, plan, lake_root=lake_root, feed=feed, symbols=symbols,
+                paths=paths, holdout_guard=holdout_guard, cached_suppliers=cached_suppliers_flag,
+            )
+            prepared_ctx = None
+            for prepared_ctx in prepared_contexts:
+                if prepared_ctx is not None:
+                    save_preparation(prepared_ctx, cfg, Path(_preparation_owner.name))
+            del prepared_contexts, prepared_ctx
+        except BaseException:
+            _preparation_owner.cleanup()
+            raise
     _phase_profile.begin("optuna_optimize")
     try:
         run_bowaka_optimization_dispatch(
@@ -2748,6 +2777,7 @@ def run_walkforward_study(
                 "code_hash": code_hash,
                 "objective_artifact_mode": objective_artifact_mode,
                 "cached_suppliers": cached_suppliers_flag,
+                "preparation_cache_root": _preparation_owner.name if _preparation_owner else None,
             },
             n_trials=trials,
             n_jobs=int(study.n_jobs),
@@ -2765,6 +2795,7 @@ def run_walkforward_study(
             ],
         )
     except structural as struct_exc:
+        _phase_profile.worker_profiles = study.study.user_attrs.get("worker_profiles", [])
         failure_reason = (
             f"structural exception escaped optimize: "
             f"{type(struct_exc).__name__}: {struct_exc}"
@@ -2800,7 +2831,13 @@ def run_walkforward_study(
         finally:
             _counters_cm.__exit__(None, None, None)
         raise OptunaStudyInvalidError(failure_reason) from struct_exc
+    finally:
+        _phase_profile.end()
+        if _preparation_owner is not None:
+            _preparation_owner.cleanup()
 
+    _phase_profile.worker_profiles = study.study.user_attrs.get("worker_profiles", [])
+    _phase_profile.end()  # do not charge trial inspection/finalization to optimize
     import optuna
 
     # Speedup §6.2 / Phase 7 — pruned trials are recorded but NEVER part of

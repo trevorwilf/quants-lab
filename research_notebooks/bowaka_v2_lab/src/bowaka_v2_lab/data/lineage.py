@@ -564,6 +564,23 @@ def _all_lake_parquet_paths(lake_root: Path) -> list[Path]:
     return sorted(out, key=lambda p: p.relative_to(lake_root).as_posix())
 
 
+def data_identity_hash(components: Mapping[str, Any]) -> str:
+    """Identity of the recorded lake, independent of experiment/config identity.
+
+    Fail closed on incomplete/legacy component payloads. Never substitute this
+    for the original composite hash: both are retained for provenance.
+    """
+    required = {
+        "manifest_canonical", "parquet_partition_paths", "parquet_footer_hashes",
+        "asset_snapshot_id", "adjustment_policy", "config_hash", "code_manifest_hash",
+    }
+    if not required.issubset(components):
+        raise ValueError("Incomplete content-addressed dataset components")
+    return _sha256_of_obj({
+        k: v for k, v in components.items() if k not in {"config_hash", "code_manifest_hash"}
+    })
+
+
 def content_addressed_dataset_hash(
     *,
     lake_root: Path,
@@ -620,6 +637,7 @@ def content_addressed_dataset_hash(
 __all__ = [
     "build_dataset_lineage",
     "content_addressed_dataset_hash",
+    "data_identity_hash",
     "load_lake_manifest",
     "_coerce_lake_root",
     "resolve_lake_root",

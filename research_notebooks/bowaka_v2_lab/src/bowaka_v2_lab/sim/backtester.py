@@ -266,6 +266,7 @@ def _build_fade_score_fn(
     volume_curve: Optional[pd.DataFrame],
     minute_bars_supplier: Optional[Callable[[str, Any], pd.DataFrame | None]],
     session_minute_supplier: Optional[Callable[[str, _dt.date], pd.DataFrame | None]],
+    baseline_by_symbol: Optional[Mapping[str, Any]] = None,
 ) -> Callable[[Any, pd.Timestamp], Optional[float]]:
     """Build the signal-fade re-scoring closure (Realism Phase 7, Task 5).
 
@@ -285,7 +286,9 @@ def _build_fade_score_fn(
     score_cfg = dict((cfg.get("scoring") or cfg.get("score") or {}))
     # Per-symbol prior baselines from the session daily cache.
     cache_by_symbol: dict[str, dict] = {}
-    if daily_cache is not None and len(daily_cache) > 0:
+    if baseline_by_symbol is not None:
+        cache_by_symbol = baseline_by_symbol
+    elif daily_cache is not None and len(daily_cache) > 0:
         for _, r in daily_cache.iterrows():
             cache_by_symbol[str(r.get("symbol"))] = r.to_dict()
 
@@ -706,6 +709,8 @@ def run_backtest(
     # score / event-builder path so candidate events are bit-identical to the
     # legacy scanner. Default ``None`` preserves the legacy path verbatim.
     scan_matrix_store: Optional[Any] = None,
+    scan_context_by_session: Optional[Mapping[_dt.date, Any]] = None,
+    prepared_universe: Optional[tuple] = None,
 ) -> BacktestResult:
     """Run a complete v2 backtest.
 
@@ -730,9 +735,13 @@ def run_backtest(
     # synthetic universe in a non-smoke run. ``pit_records_by_session`` is the
     # subset supplied as real PIT records — universe artifacts are written for
     # exactly those sessions.
-    universe_snapshot_by_session, pit_records_by_session = _normalise_universe_by_session(
-        universe_snapshot_by_session, sim_mode=sim_cfg.mode
-    )
+    if (prepared_universe is not None and prepared_universe[0] == sim_cfg.mode
+            and prepared_universe[1] is universe_snapshot_by_session):
+        universe_snapshot_by_session, pit_records_by_session = prepared_universe[2:]
+    else:
+        universe_snapshot_by_session, pit_records_by_session = _normalise_universe_by_session(
+            universe_snapshot_by_session, sim_mode=sim_cfg.mode
+        )
     strategy_hash = canonical_strategy_hash(cfg_dict)
     run_hash = canonical_run_hash(cfg_dict)
 
@@ -1069,6 +1078,7 @@ def run_backtest(
         scan_session_ctx = build_scan_session_context(
             cfg_dict, daily_cache, universe, session_scan_times,
             volume_curve=volume_curve, collect_gate_dump=collect_gate_dump,
+            precomputed=(scan_context_by_session or {}).get(session_date),
         )
         # Speedup report v2 §6.1 / Phase 3 — open this session's matrix
         # partition when the compatibility runtime is active. A holdout
@@ -1232,6 +1242,7 @@ def run_backtest(
                 cfg=cfg_dict, daily_cache=daily_cache, volume_curve=volume_curve,
                 minute_bars_supplier=minute_bars_supplier,
                 session_minute_supplier=session_minute_supplier,
+                baseline_by_symbol=scan_session_ctx.cache_by_sym,
             )
             same_minute = (
                 ((cfg_dict.get("simulation") or {}).get("same_minute_resolution"))

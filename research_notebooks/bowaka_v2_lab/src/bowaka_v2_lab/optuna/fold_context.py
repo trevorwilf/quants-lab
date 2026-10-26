@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import time as _time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional
 
 import pandas as pd
@@ -125,6 +125,8 @@ class FoldRuntimeContext:
     # legacy scanner path. The per-trial ``run_backtest`` reads per-session
     # partitions from it via the compatibility runtime.
     scan_matrix_store: Optional[Any] = None
+    scan_context_by_session: Mapping[_dt.date, Any] = field(default_factory=dict)
+    prepared_universe: Optional[tuple] = None
 
 
 def assert_search_space_does_not_affect_context(
@@ -198,7 +200,11 @@ def _open_fold_scan_matrix_store(
     if store_root is None:
         return None  # genuinely unconfigured -> legacy scanner
     try:
-        return ScanMatrixStore(store_root, readonly=True)
+        return ScanMatrixStore(
+            store_root, readonly=True,
+            max_cached_sessions=int(sm_cfg.get("max_cached_sessions", 32)),
+            max_cached_bytes=int(sm_cfg.get("max_cached_bytes", 2 * 1024**3)),
+        )
     except Exception as exc:  # noqa: BLE001 — configured-but-broken MUST fail loud
         raise OptunaStudyInvalidError(
             "scan-matrix runtime is enabled "
@@ -226,6 +232,7 @@ def _build_one_fold_context(
     holdout_guard: HoldoutGuard,
     cached_suppliers: bool = False,
     scope: str = "validation",
+    preparation_cache_root: Optional[str] = None,
 ) -> Optional[FoldRuntimeContext]:
     """Build a :class:`FoldRuntimeContext` for one ``(val_start, val_end)``
     window. Returns ``None`` for an empty session window (so the caller can
@@ -242,6 +249,14 @@ def _build_one_fold_context(
     if not sessions:
         return None
     cfg = dict(base_cfg)
+    prepared = None
+    if preparation_cache_root is not None:
+        from .shared_preparation import load_preparation
+
+        prepared = load_preparation(
+            preparation_cache_root, fold_id, cfg, feed=feed,
+            lake_root=lake_root, symbols=symbols, sessions=sessions,
+        )
     intraday_policy = resolve_intraday_window_policy(cfg)
     quote_max_age = float(
         (cfg.get("execution") or {}).get("max_quote_age_seconds", 60)
@@ -290,20 +305,21 @@ def _build_one_fold_context(
         .get("batch_daily_cache", {}).get("enabled", False)
     )
     _ctx_t_start = _time.perf_counter()
-    universe = build_pit_universe_for_sessions(sessions, cfg, MarketDataStore(lake_root))
-    daily_cache: dict[_dt.date, pd.DataFrame] = {}
+    universe = (prepared["universe"] if prepared is not None else
+                build_pit_universe_for_sessions(sessions, cfg, MarketDataStore(lake_root)))
+    daily_cache: dict[_dt.date, pd.DataFrame] = prepared["daily_cache"] if prepared is not None else {}
     eligible: dict[_dt.date, tuple[str, ...]] = {}
     scan_times: dict[_dt.date, tuple[Any, ...]] = {}
     for s in sessions:
         sess_syms = list(eligible_symbols(universe.get(s, {})) or symbols)
         eligible[s] = tuple(sess_syms)
         scan_times[s] = tuple(scan_times_for_session(s, cfg))
-        if not batch_flag:
+        if not batch_flag and prepared is None:
             daily_cache[s] = build_daily_cache_from_lake(
                 lake_root, sess_syms, s, feed=feed,
                 daily_adjustment=daily_adjustment,
             )
-    if batch_flag:
+    if batch_flag and prepared is None:
         from ..data.daily_cache_batch import build_daily_cache_for_sessions_from_lake
 
         daily_cache = build_daily_cache_for_sessions_from_lake(
@@ -350,7 +366,10 @@ def _build_one_fold_context(
         ((cfg.get("optuna") or {}).get("acceleration") or {})
         .get("startup_dq_cache", {}).get("enabled", False)
     )
-    if cache_flag:
+    if prepared is not None:
+        startup_dq_report = prepared["startup_dq_report"]
+        startup_dq_failure = prepared["startup_dq_failure"]
+    if cache_flag and prepared is None:
         from ..data.data_quality import (
             DQ_CHECK_INVARIANCE_VERSION,
             build_data_quality_report,
@@ -475,6 +494,15 @@ def _build_one_fold_context(
             required_sessions=sessions,
         )
 
+    from ..scanner.scan_context import build_scan_session_context
+    from ..sim.backtester import _normalise_universe_by_session
+
+    sim_mode = str((cfg.get("simulation") or {}).get("mode", "smoke_fixture"))
+    snapshots, pit_records = _normalise_universe_by_session(universe, sim_mode=sim_mode)
+    scan_contexts = {
+        s: build_scan_session_context(cfg, daily_cache[s], snapshots[s], scan_times[s], collect_gate_dump=False)
+        for s in sessions if s in daily_cache and snapshots.get(s) is not None
+    }
     return FoldRuntimeContext(
         fold_id=fold_id,
         val_start=val_start, val_end=val_end,
@@ -496,6 +524,8 @@ def _build_one_fold_context(
         startup_dq_report=startup_dq_report,
         startup_dq_failure=startup_dq_failure,
         scan_matrix_store=scan_matrix_store,
+        scan_context_by_session=scan_contexts,
+        prepared_universe=(sim_mode, universe, snapshots, pit_records),
     )
 
 
@@ -509,6 +539,7 @@ def build_fold_contexts(
     paths: BowakaV2Paths,
     holdout_guard: HoldoutGuard,
     cached_suppliers: bool = False,
+    preparation_cache_root: Optional[str] = None,
 ) -> tuple[Optional[FoldRuntimeContext], ...]:
     """Build one :class:`FoldRuntimeContext` per validation split.
 
@@ -530,6 +561,7 @@ def build_fold_contexts(
             symbols=syms, paths=paths, holdout_guard=holdout_guard,
             cached_suppliers=cached_suppliers,
             scope="validation",
+            preparation_cache_root=preparation_cache_root,
         )
         contexts.append(ctx)
     return tuple(contexts)

@@ -1,0 +1,53 @@
+Bowaka performance release validation -- 2026-10-26
+
+Scope: implement the previously approved improvements, excluding item 9
+(worker scheduling/load balancing). Numba is a separate, last-stage gate.
+No live deployment, data refresh, new optimization search, sampler changes,
+or changes to the saved finalist parameters are authorized by this work.
+
+Original revision: 52c585b. Full implementation checkpoint: c9cf619 on the
+separate perf/bowaka-performance-20261026 branch. This non-Numba branch
+deliberately retains the original forming_bar.py source bytes, keeping all
+five matrix source-freshness hashes compatible with the original matrices.
+Do not merge the other branch wholesale after this branch is promoted.
+
+Completed:
+- Verified all 213 original experiment source/config SHA-256 values.
+- Recovered comparison from completed 5000-trial/128-finalist arms without
+  rerunning searches, modifying original reports, or weakening data identity.
+  Report: artifacts/dimension_pruning/20261024_235333/comparison_recovered.json
+  Baseline best objective: -0.18113951915092832
+  Reduced best objective:  -0.13070810861720528
+  Difference:              +0.05043141053372305
+  Both arms have zero robust_ok and zero qualified finalists. The saved
+  winners are fallback rankings, not promotion-ready trading strategies.
+- Non-Numba unit/parity/selected offline integration suite:
+  1791 passed, 1 skipped, 3 deselected, 14 warnings in 213.65 seconds.
+- Warm benchmark fixture / replay comparator checks: 4 passed. The fixture
+  is identity/checksum checked and every substituted preparation function
+  is restored before any backtest is timed. Full end-to-end fidelity replays
+  do not use this benchmark fixture.
+
+In progress (NOT a release approval):
+- Full historical baseline and non-Numba fixed-parameter replays for BOTH
+  saved winners across all three validation folds and the final holdout.
+- Exact decisions, ranks, trading IDs, orders, fills, trades, equity and
+  objective comparison. Only forensic config_hash and run_id are excluded;
+  the same private UUID stream is used for each fold. No tolerance is
+  permitted for non-Numba results.
+- Isolated warm-loop timing and memory measurements remain pending.
+- Merge/smoke verification and Numba full-data tests remain pending.
+
+Execution environment:
+- Docker was initially stopped; restore that state when work finishes.
+- XMRig was already stopped; keep it stopped for multithreaded work and
+  do not restart it automatically.
+- Production containers remain stopped. Validation is network-isolated;
+  production lake/matrices and original source snapshot are read-only.
+- Full data output volume: bowaka_perf_validation_20261026 (/validation).
+  Baseline replay: /validation/baseline/replay
+  Non-Numba replay: /validation/nonnumba/replay
+- /validation/off contains an intentionally stopped, INCOMPLETE pure-Python
+  matrix build. It must never be treated as a verified complete matrix.
+- No production source, matrix, optimization database or bot config has
+  been promoted by this checkpoint. Unrelated main-worktree edits remain.

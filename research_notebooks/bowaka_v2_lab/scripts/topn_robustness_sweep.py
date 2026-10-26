@@ -721,6 +721,7 @@ def main(argv=None) -> int:
     p.add_argument("--out", default=None, help="markdown path (default artifacts/optuna/topn_robustness_<study>.md)")
     p.add_argument("--dry-run", action="store_true",
                    help="rank + render the table from stored trial attrs only; SKIP backtests")
+    p.add_argument("--resume", action="store_true", help="resume matching per-finalist checkpoints at --out")
     p.add_argument("--from-json", default=None,
                    help="regenerate the markdown from a prior sweep's JSON (no backtests); "
                         "re-applies the verdict logic")
@@ -798,6 +799,9 @@ def main(argv=None) -> int:
         ))
 
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    out_path = Path(args.out) if args.out else (
+        Path(s["paths"].artifact_root) / "optuna" / f"topn_robustness_{study_name}.md"
+    )
     if args.dry_run:
         for f in finalists:
             f.update(neighbour_scores=[], neighbour_min=None, neighbour_max=None,
@@ -807,6 +811,33 @@ def main(argv=None) -> int:
                      holdout_collapse=None)
         results = finalists
     else:
+        from bowaka_v2_lab.utils.checkpoints import FinalistCheckpoint, source_digest, digest
+        from bowaka_v2_lab.data.lineage import content_addressed_dataset_hash
+
+        # Full content-addressed identity: never mix saved results with a refreshed
+        # lake, a different candidate set, changed source, or a different rescore mode.
+        config_digest = digest([s["cfg"], s_rescore["cfg"]])
+        code_digest = source_digest(Path(__file__).resolve().parents[3])
+        lake_identity = content_addressed_dataset_hash(
+            lake_root=Path(s_rescore["lake_root"]), config_hash=config_digest,
+            code_manifest_hash=code_digest,
+        )["dataset_hash"]
+        checkpoint = FinalistCheckpoint(out_path.with_suffix(".checkpoints"), {
+            "study": study_name, "config": config_digest, "code": code_digest,
+            "lake": lake_identity, "neighbours": args.neighbours, "finalists": finalists,
+        }, resume=args.resume)
+        results = []
+        pending = []
+        for finalist in finalists:
+            saved = checkpoint.load(finalist)
+            if saved is None:
+                pending.append(finalist)
+            else:
+                results.append(saved)
+        if not pending:
+            results = checkpoint.in_completion_order(results)
+            return _emit(results, study_name, cfg_path, s["plan"], args.neighbours, ts, out_path,
+                         base_cfg=s["cfg"])
         plan = s_rescore["plan"]  # re-score window (== search window in two-stage)
         print("building validation + holdout fold contexts (once; workers inherit)...", flush=True)
         t0 = time.perf_counter()
@@ -829,15 +860,21 @@ def main(argv=None) -> int:
         print(f"sweeping {len(finalists)} finalists × {args.neighbours} neighbours "
               f"on {n_jobs} workers...", flush=True)
         ctx = mp.get_context("fork")
-        results = []
         with cf.ProcessPoolExecutor(max_workers=n_jobs, mp_context=ctx) as ex:
-            futs = {ex.submit(_eval_finalist, f): f["number"] for f in finalists}
+            futs = {ex.submit(_eval_finalist, f): f for f in pending}
+            failures = []
             for fut in cf.as_completed(futs):
                 try:
-                    results.append(fut.result())
-                    print(f"  finalist trial {futs[fut]} done ({len(results)}/{len(finalists)})", flush=True)
+                    result = fut.result()
+                    checkpoint.save(futs[fut], result)
+                    results.append(result)
+                    print(f"  finalist trial {futs[fut]['number']} done ({len(results)}/{len(finalists)})", flush=True)
                 except Exception as exc:  # noqa: BLE001
-                    print(f"  finalist trial {futs[fut]} FAILED: {exc}", flush=True)
+                    failures.append(futs[fut]["number"])
+                    print(f"  finalist trial {futs[fut]['number']} FAILED: {exc}", flush=True)
+        if failures:
+            raise RuntimeError(f"Incomplete sweep: {failures}; completed finalists checkpointed. Use --resume.")
+        results = checkpoint.in_completion_order(results)
 
     out_path = Path(args.out) if args.out else (
         Path(s["paths"].artifact_root) / "optuna" / f"topn_robustness_{study_name}.md"

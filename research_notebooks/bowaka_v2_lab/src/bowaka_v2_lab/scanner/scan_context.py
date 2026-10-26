@@ -30,6 +30,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from typing import Any, Mapping
+from types import MappingProxyType
 
 import pandas as pd
 
@@ -48,6 +49,9 @@ class ScanSessionContext:
     #: ``fallback_opening_15m_share`` configured in ``historical_features``.
     volume_curve_fraction_by_scan_bucket: Mapping[tuple[pd.Timestamp, str], float]
     collect_gate_dump: bool = True
+    invariant_key: str = ""
+    _source_daily_cache: Any = field(default=None, repr=False, compare=False)
+    _source_universe: Any = field(default=None, repr=False, compare=False)
     #: §10h Opt A — mutable per-session memo for the matrix evaluator's
     #: session-constant baseline arrays (adv / prior_atr_pct / ema_slope /
     #: has_baseline / instrument_pass), keyed by ``allow_unknown``. Built ONCE per
@@ -76,8 +80,25 @@ def build_scan_session_context(
     volume_curve: pd.DataFrame | None = None,
     *,
     collect_gate_dump: bool = True,
+    precomputed: ScanSessionContext | None = None,
 ) -> ScanSessionContext:
     """Build the per-session context once for an entire session of scans."""
+    invariant_key = _config_hash({
+        "historical_features": cfg.get("historical_features"),
+        "scan_times": list(scan_times),
+    })
+    if (precomputed is not None and volume_curve is None and precomputed.invariant_key == invariant_key
+            and precomputed._source_daily_cache is daily_cache and precomputed._source_universe is universe_snapshot):
+        # Keep trial config identity and mutable evaluator memos fresh. Only
+        # trial-invariant, read-only inputs are reused across trials.
+        return ScanSessionContext(
+            universe_meta_by_sym=precomputed.universe_meta_by_sym,
+            cache_by_sym=precomputed.cache_by_sym,
+            volume_curve_fraction_by_scan_bucket=precomputed.volume_curve_fraction_by_scan_bucket,
+            config_hash_v=_config_hash(cfg), collect_gate_dump=bool(collect_gate_dump),
+            invariant_key=invariant_key,
+            _source_daily_cache=daily_cache, _source_universe=universe_snapshot,
+        )
     universe_meta_by_sym: dict[str, dict] = {
         s["symbol"]: dict(s) for s in (universe_snapshot.get("symbols") or [])
     }
@@ -113,11 +134,13 @@ def build_scan_session_context(
             )
 
     return ScanSessionContext(
-        universe_meta_by_sym=universe_meta_by_sym,
-        cache_by_sym=cache_by_sym,
+        universe_meta_by_sym=MappingProxyType({k: MappingProxyType(v) for k, v in universe_meta_by_sym.items()}),
+        cache_by_sym=MappingProxyType({k: MappingProxyType(v) for k, v in cache_by_sym.items()}),
         config_hash_v=_config_hash(cfg),
-        volume_curve_fraction_by_scan_bucket=vcf_map,
+        volume_curve_fraction_by_scan_bucket=MappingProxyType(vcf_map),
         collect_gate_dump=bool(collect_gate_dump),
+        invariant_key=invariant_key if volume_curve is None else "",
+        _source_daily_cache=daily_cache, _source_universe=universe_snapshot,
     )
 
 

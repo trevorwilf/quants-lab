@@ -41,6 +41,8 @@ class WorkerResult:
     n_failed: int = 0
     error: Optional[str] = None
     elapsed_seconds: float = 0.0
+    profile_counters: dict[str, Any] = field(default_factory=dict)
+    rss_peak_gib: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -226,6 +228,7 @@ def _worker_entrypoint(spec: WorkerSpec, q: "_mp.Queue") -> None:
             n_failed=after_failed - before_failed,
             error=None,
             elapsed_seconds=time.monotonic() - start_at,
+            **_worker_profile(),
         ))
     except Exception as exc:  # noqa: BLE001 — pre-optimize failure
         q.put(WorkerResult(
@@ -234,6 +237,17 @@ def _worker_entrypoint(spec: WorkerSpec, q: "_mp.Queue") -> None:
             error=f"{type(exc).__name__}: {exc}",
             elapsed_seconds=time.monotonic() - start_at,
         ))
+
+
+def _worker_profile() -> dict[str, Any]:
+    from ..utils.process_memory import rss_peak_gib
+    from ..utils.profile_counters import current_profile_counters
+
+    try:
+        counters = current_profile_counters().snapshot()
+    except LookupError:
+        counters = {}
+    return {"profile_counters": counters, "rss_peak_gib": rss_peak_gib()}
 
 
 def _drain_worker_results(

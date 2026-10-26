@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import shutil
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
@@ -212,6 +213,8 @@ class ScanMatrixStore:
         *,
         readonly: bool = True,
         holdout_window: tuple[_dt.date, _dt.date] | None = None,
+        max_cached_sessions: int = 32,
+        max_cached_bytes: int = 2 * 1024**3,
     ):
         self.root = Path(root)
         self.readonly = bool(readonly)
@@ -220,6 +223,17 @@ class ScanMatrixStore:
         if not manifest_path.is_file():
             raise FileNotFoundError(f"scan matrix manifest missing: {manifest_path}")
         self._manifest_dict = json.loads(manifest_path.read_text(encoding="utf-8"))
+        st = manifest_path.stat()
+        self._generation = (st.st_mtime_ns, st.st_size, st.st_ino)
+        self._session_cache = OrderedDict()
+        self._cache_bytes = 0
+        self.max_cached_sessions = max(0, int(max_cached_sessions)) if readonly else 0
+        self.max_cached_bytes = max(0, int(max_cached_bytes))
+
+    def clear_session_cache(self) -> None:
+        # Do not forcibly close mappings: a caller may still hold a session view.
+        self._session_cache.clear()
+        self._cache_bytes = 0
 
     @property
     def manifest(self) -> dict[str, Any]:
@@ -251,6 +265,16 @@ class ScanMatrixStore:
         purpose: str = "objective",
     ) -> ScanMatrixSession:
         self.assert_can_read(session_date, purpose=purpose)
+        # The holdout guard deliberately runs BEFORE even a cache hit.
+        st = (self.root / "manifest.json").stat()
+        if (st.st_mtime_ns, st.st_size, st.st_ino) != self._generation:
+            self.clear_session_cache()
+            raise MatrixVerifyError("Scan matrix changed while open; reopen and revalidate the store")
+        if session_date in self._session_cache:
+            self._session_cache.move_to_end(session_date)
+            _count_session_cache("matrix_session_cache_hits")
+            return self._session_cache[session_date][0]
+        _count_session_cache("matrix_session_cache_misses")
         sess_dir = self.root / f"session={session_date.isoformat()}"
         if not sess_dir.is_dir():
             raise FileNotFoundError(
@@ -271,7 +295,7 @@ class ScanMatrixStore:
         stat_i8 = {col: _mmap(f"stat_i8__{col}.npy") for col in STATIC_INT8_COLUMNS}
 
         universe_meta = pd.read_parquet(sess_dir / "universe_meta.parquet")
-        return ScanMatrixSession(
+        result = ScanMatrixSession(
             session_date=session_date,
             root=sess_dir,
             scan_timestamps_ns=scan_ts,
@@ -283,6 +307,28 @@ class ScanMatrixStore:
             static_int8=stat_i8,
             universe_meta=universe_meta,
         )
+        arrays = [scan_ts, symbol_ids, *dyn_f64.values(), *dyn_i64.values(),
+                  *dyn_u8.values(), *stat_f64.values(), *stat_i8.values()]
+        size = sum(a.nbytes for a in arrays) + int(universe_meta.memory_usage(deep=True).sum())
+        if self.max_cached_sessions and size <= self.max_cached_bytes:
+            while self._session_cache and (
+                len(self._session_cache) >= self.max_cached_sessions
+                or self._cache_bytes + size > self.max_cached_bytes
+            ):
+                _, (_, evicted_size) = self._session_cache.popitem(last=False)
+                self._cache_bytes -= evicted_size
+            self._session_cache[session_date] = (result, size)
+            self._cache_bytes += size
+        return result
+
+
+def _count_session_cache(name: str) -> None:
+    from ..utils.profile_counters import counters_enabled, current_profile_counters
+    if counters_enabled():
+        try:
+            current_profile_counters().inc(**{name: 1})
+        except LookupError:
+            pass
 
 
 # ---- input hashing --------------------------------------------------------
@@ -505,6 +551,7 @@ def build_session_partition(
     *,
     store_root: Path,
     scope: str = "validation",
+    build_input_identity: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build one session partition under ``store_root`` (matrix doc §8.2).
 
@@ -638,9 +685,17 @@ def build_session_partition(
             continue
 
         _cols = {c.lower(): c for c in full_bars.columns}
-        if use_numba and all(
+        kernel_safe = use_numba and all(
             k in _cols for k in ("open", "high", "low", "close", "volume")
-        ):
+        )
+        if kernel_safe:
+            timestamps = pd.DatetimeIndex(full_bars[ts_col])
+            kernel_safe = (
+                timestamps.tz is not None and not timestamps.hasnans and timestamps.is_monotonic_increasing
+                and np.isfinite(full_bars[[_cols[k] for k in ("open", "high", "low", "close", "volume")]]
+                                .to_numpy(dtype=np.float64)).all()
+            )
+        if kernel_safe:
             # Compiled path: one njit pass per symbol over all scans. Bars are
             # sorted ascending by ns-UTC ts (forcing ns avoids the µs astype
             # gotcha) so the cumulative reductions match the per-scan slice.
@@ -800,6 +855,7 @@ def build_session_partition(
             "n_scans": n_scans,
             "n_symbols": n_symbols,
             "checksums": checksums,
+            "build_input_identity": build_input_identity,
         }, indent=2),
         encoding="utf-8",
     )
@@ -950,6 +1006,7 @@ def _build_session_partitions(
     store_root: Path,
     scope: str,
     n_workers: int,
+    build_input_identity: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Build each session's matrix partition, returning the per-session manifest
     fragments in SESSION order.
@@ -966,7 +1023,8 @@ def _build_session_partitions(
     """
     def _serial() -> list[dict[str, Any]]:
         return [
-            build_session_partition(sd, cfg, lake_root, feed, store_root=store_root, scope=scope)
+            build_session_partition(sd, cfg, lake_root, feed, store_root=store_root, scope=scope,
+                                    **({"build_input_identity": build_input_identity} if build_input_identity else {}))
             for sd in sessions
         ]
 
@@ -987,12 +1045,30 @@ def _build_session_partitions(
             ex.submit(
                 build_session_partition, sd, cfg, lake_root, feed,
                 store_root=store_root, scope=scope,
+                **({"build_input_identity": build_input_identity} if build_input_identity else {}),
             ): sd
             for sd in sessions
         }
         for fut in as_completed(futs):
             results[futs[fut]] = fut.result()  # fail-loud — propagate worker errors
     return [results[sd] for sd in sessions]
+
+
+def _partition_reusable(folder: Path, identity: str) -> bool:
+    """Reuse only a complete partition from identical inputs, with every checksum intact."""
+    try:
+        manifest = json.loads((folder / "session_manifest.json").read_text(encoding="utf-8"))
+        checksums = manifest.get("checksums") or {}
+        required = {"scan_timestamps_ns.int64.npy", "symbol_ids.int32.npy", "universe_meta.parquet"}
+        for prefix, columns in (("dyn_f64", DYNAMIC_FLOAT64_COLUMNS), ("dyn_i64", DYNAMIC_INT64_COLUMNS),
+                                ("dyn_u8", DYNAMIC_UINT8_COLUMNS), ("stat_f64", STATIC_FLOAT64_COLUMNS),
+                                ("stat_i8", STATIC_INT8_COLUMNS)):
+            required.update(f"{prefix}__{col}.npy" for col in columns)
+        return (manifest.get("build_input_identity") == identity and required.issubset(checksums)
+                and all(Path(name).name == name and (folder / name).is_file()
+                        and _file_sha256(folder / name) == expected for name, expected in checksums.items()))
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def build_scan_matrix(
@@ -1003,6 +1079,7 @@ def build_scan_matrix(
     reserve_gib: float = 32.0,
     max_optuna_workers: int = 8,
     store_root: Optional[Path] = None,
+    reuse_unchanged: bool = True,
 ) -> Path:
     """Build the per-session matrix partitions + top-level manifest.
 
@@ -1109,10 +1186,30 @@ def build_scan_matrix(
     # is byte-identical to the serial build (deterministic per-session partitions);
     # falls back to serial when n_workers<=1 / a single session / fork is
     # unavailable.
-    _prewarm_pit_daily_cache(sessions, cfg, lake_root)
+    # A conservative, whole-lake key: never assume an old session is unchanged
+    # merely because its date is unchanged (CA/asset/daily revisions matter).
+    # A legacy partition without this identity is rebuilt once. Interrupted builds
+    # can subsequently reuse their completed partitions after checksum validation.
+    from ..data.lineage import content_addressed_dataset_hash, data_identity_hash
+    from ..utils.checkpoints import digest, source_digest
+    import platform
+
+    content = content_addressed_dataset_hash(lake_root=lake_root, config_hash="", code_manifest_hash="")
+    build_identity = digest({
+        "data": data_identity_hash(content["components"]),
+        "matrix_inputs": compute_matrix_input_hash(cfg, plan, {scope: sessions}),
+        "source": source_digest(repo_root), "numba": _numba_scan_features_enabled(cfg),
+        "python": platform.python_version(), "numpy": np.__version__, "pandas": pd.__version__,
+        "numba_version": __import__("numba").__version__ if _numba_scan_features_enabled(cfg) else None,
+    })
+    pending = [s for s in sessions if not (reuse_unchanged and _partition_reusable(
+        store_root / f"session={s}", build_identity))]
+    if pending:
+        _prewarm_pit_daily_cache(pending, cfg, lake_root)
     session_manifests: list[dict[str, Any]] = _build_session_partitions(
-        sessions, cfg, lake_root, feed,
+        pending, cfg, lake_root, feed,
         store_root=store_root, scope=scope, n_workers=n_workers,
+        build_input_identity=build_identity,
     )
 
     matrix_id = hashlib.sha256(

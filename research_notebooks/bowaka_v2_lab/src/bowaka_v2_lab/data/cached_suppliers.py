@@ -4,9 +4,8 @@ Speedup report §5.3 / §10.3 / §11.2 Phase 3. Wraps the shared
 :class:`bowaka_common.marketdata.MarketDataStore` to eliminate repeated
 Parquet reads: each `(symbol, year, month, feed, adjustment)` partition is
 loaded ONCE per process, normalized identically to the store, and served on
-subsequent calls from an in-memory frame via boolean masking (no `searchsorted`
-yet — the parity-first implementation; vectorisation can come later if a hot
-profile justifies it). The boundary semantics MUST match
+subsequent calls from an in-memory frame via indexed timestamp slicing.
+The boundary semantics MUST match
 ``MarketDataStore.minute_bars`` exactly: ``[start, end]`` **both ends
 inclusive**, ``sort_values("timestamp")``, ``drop_duplicates(subset=
 ["timestamp"], keep="last")``, tz-aware UTC.
@@ -217,12 +216,21 @@ class CachedSessionMarketData:
         for year, month in _months_between(start_ts, end_ts):
             df = self._minute_month(symbol, year, month)
             if not df.empty:
-                frames.append(df)
+                # Cached partitions are sorted/deduplicated once on load.
+                # Timestamp.searchsorted handles datetime units and tz offsets
+                # without an unsafe implicit ns assumption. NaT sorts last.
+                times = df["timestamp"]
+                lo = int(times.searchsorted(start_ts, side="left"))
+                hi = int(times.searchsorted(end_ts, side="right"))
+                frames.append(df.iloc[lo:hi])
         if not frames:
             return _empty_bars()
-        cat = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
+        if len(frames) == 1:
+            # A fresh frame prevents callers from modifying the cached partition.
+            return frames[0].reset_index(drop=True).copy()
+        cat = pd.concat(frames, ignore_index=True)
         # Boundary semantics: both ends INCLUSIVE (matches MarketDataStore.minute_bars).
-        sliced = cat[(cat["timestamp"] >= start_ts) & (cat["timestamp"] <= end_ts)]
+        sliced = cat
         return (
             sliced.sort_values("timestamp")
             .drop_duplicates(subset=["timestamp"], keep="last")
@@ -243,10 +251,12 @@ class CachedSessionMarketData:
         if df is None or df.empty:
             return None
         # Audit P1-002 — record the row's actual UTC timestamp.
-        eligible = df[df["timestamp"] <= target]
-        if eligible.empty:
+        if pd.isna(target):
             return None
-        row = eligible.iloc[-1]  # sorted ascending; last <= target is most recent
+        index = int(df["timestamp"].searchsorted(target, side="right")) - 1
+        if index < 0:
+            return None
+        row = df.iloc[index]  # right side preserves last duplicate <= target
         age = float((target - row["timestamp"]).total_seconds())
         max_age = float(
             max_age_seconds if max_age_seconds is not None else self.default_max_age_seconds

@@ -55,7 +55,16 @@ def verify_pair(results: dict) -> dict:
     a, b = results["baseline30"], results["reduced28"]
     if a["study_name"] == b["study_name"]:
         raise RuntimeError("Experiment arms share a study")
-    for key in ("dataset_hash", "code_hash", "fold_definitions", "holdout_definition", "seed"):
+    am, bm = a["study_metadata"], b["study_metadata"]
+    if not am.get("dataset_hash") or not bm.get("dataset_hash"):
+        raise RuntimeError("Incomparable experiment arms: dataset_hash missing")
+    if am["dataset_hash"] != bm["dataset_hash"]:
+        if (am.get("data_identity_schema_version") != 1
+                or bm.get("data_identity_schema_version") != 1
+                or not am.get("data_identity_hash")
+                or am["data_identity_hash"] != bm.get("data_identity_hash")):
+            raise RuntimeError("Incomparable experiment arms: dataset_hash differs without verified data identity")
+    for key in ("code_hash", "fold_definitions", "holdout_definition", "seed"):
         av, bv = a["study_metadata"].get(key), b["study_metadata"].get(key)
         if av is None or av != bv:
             raise RuntimeError(f"Incomparable experiment arms: {key}")
@@ -67,8 +76,70 @@ def verify_pair(results: dict) -> dict:
         "baseline_study": a["study_name"], "reduced_study": b["study_name"],
         "baseline_best_objective": a["best_value"], "reduced_best_objective": b["best_value"],
         "reduced_minus_baseline": b["best_value"] - a["best_value"],
+        "dataset_hashes": {"baseline30": am["dataset_hash"], "reduced28": bm["dataset_hash"]},
+        "data_identity_hash": am.get("data_identity_hash"),
         "interpretation": "One paired search; review per-fold outcomes and robustness. Not a promotion decision.",
     }
+
+
+def recover_comparison(root: Path, *, lake_root: Path, source_snapshot: Path | None = None) -> Path:
+    """Recompare saved, completed arms without changing original artifacts.
+
+    Legacy summaries did not retain data-only identity. Reconstruct EACH original
+    composite using its recorded config/code hashes and require an exact match
+    before attesting shared data. A subsequently refreshed lake is refused.
+    """
+    from bowaka_v2_lab.data.lineage import (
+        content_addressed_dataset_hash, data_identity_hash, _sha256_of_obj,
+    )
+
+    manifest = json.loads((root / "experiment.json").read_text(encoding="utf-8"))
+    if manifest.get("status") not in {"failed", "complete"}:
+        raise RuntimeError("Refusing recovery while experiment is active or incomplete")
+    recorded_sources = manifest.get("source_sha256")
+    if not recorded_sources:
+        raise RuntimeError("Missing original source manifest")
+    for name, expected in recorded_sources.items():
+        parts = Path(name).parts
+        if "research_notebooks" not in parts:
+            raise RuntimeError(f"Unrecognized source path in manifest: {name}")
+        relative = Path(*parts[parts.index("research_notebooks"):])
+        if ".." in relative.parts:
+            raise RuntimeError("Unsafe source-manifest path")
+        original = (source_snapshot or REPO) / relative
+        if not original.is_file() or hashlib.sha256(original.read_bytes()).hexdigest() != expected:
+            raise RuntimeError(f"Original source cannot be verified: {relative}; supply an unchanged --source-snapshot")
+    results = {}
+    components = None
+    for arm in ("baseline30", "reduced28"):
+        if manifest.get("arms", {}).get(arm, {}).get("status") != "complete":
+            raise RuntimeError(f"Incomplete arm: {arm}")
+        matches = list((root / arm / "optuna").glob(f"*__prune2_{manifest['run_id']}_{arm}.json"))
+        if len(matches) != 1:
+            raise RuntimeError(f"Expected one saved study for {arm}")
+        result = json.loads(matches[0].read_text(encoding="utf-8"))
+        if result.get("status") != "ok" or result.get("n_trials_completed") != manifest["trials_per_arm"]:
+            raise RuntimeError(f"Incomplete study: {arm}")
+        meta = result["study_metadata"]
+        if not meta.get("lab_config_hash") or not meta.get("code_hash"):
+            raise RuntimeError(f"Missing original lineage: {arm}")
+        if components is None:
+            components = content_addressed_dataset_hash(
+                lake_root=lake_root, config_hash=meta["lab_config_hash"],
+                code_manifest_hash=meta["code_hash"],
+            )["components"]
+        recorded = dict(components, config_hash=meta["lab_config_hash"], code_manifest_hash=meta["code_hash"])
+        if _sha256_of_obj(recorded) != meta["dataset_hash"]:
+            raise RuntimeError(f"Cannot prove original data identity for {arm}; lake changed or lineage unavailable")
+        meta["data_identity_hash"] = data_identity_hash(recorded)
+        meta["data_identity_schema_version"] = 1
+        results[arm] = result
+    comparison = verify_pair(results)
+    comparison["recovery"] = "Original summaries and experiment manifest preserved; original composite hashes reproduced."
+    out = root / "comparison_recovered.json"
+    with out.open("x", encoding="utf-8") as handle:
+        json.dump(comparison, handle, indent=2)
+    return out
 
 
 def run(run_id: str, trials: int = 5000, startup: int = 500, finalists: int = 128,
@@ -176,5 +247,13 @@ if __name__ == "__main__":
     parser.add_argument("--startup", type=int, default=500)
     parser.add_argument("--finalists", type=int, default=128)
     parser.add_argument("--prepare-only", action="store_true", help="resolve both arms and check readiness; never launch a study")
+    parser.add_argument("--verify-existing", type=Path, help="recover comparison of completed arms; never run a study")
+    parser.add_argument("--lake-root", type=Path, help="original unchanged lake, required with --verify-existing")
+    parser.add_argument("--source-snapshot", type=Path, help="unchanged original repository source for recovery validation")
     args = parser.parse_args()
-    run(args.run_id, args.trials, args.startup, args.finalists, args.prepare_only)
+    if args.verify_existing:
+        if args.lake_root is None:
+            parser.error("--verify-existing requires --lake-root")
+        print(recover_comparison(args.verify_existing, lake_root=args.lake_root, source_snapshot=args.source_snapshot))
+    else:
+        run(args.run_id, args.trials, args.startup, args.finalists, args.prepare_only)
