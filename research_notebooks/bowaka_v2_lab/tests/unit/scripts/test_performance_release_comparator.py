@@ -1,5 +1,11 @@
 import importlib.util
+import datetime as dt
+import hashlib
+import json
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 
 def _module(name):
@@ -37,3 +43,25 @@ def test_canonicalization_only_excludes_forensic_fingerprints():
     assert module._canonical({"run_id": "volatile", "config_hash": "changed", "trades": [
         {"position_id": "a", "qty": 3, "price": 1.5, "scan_timestamp": "stable"}]}) == {
         "trades": [{"position_id": "a", "qty": 3, "price": 1.5, "scan_timestamp": "stable"}]}
+
+
+def test_prepared_symbols_preserve_full_uncapped_union_and_reject_corruption(tmp_path):
+    module = _module("validate_performance_release")
+    first, holdout, end = (dt.date(2024, 1, day) for day in (2, 3, 4))
+    plan = SimpleNamespace(splits=[SimpleNamespace(val_start=first, val_end=holdout)],
+                           final_holdout_start=holdout, final_holdout_end=end)
+    cfg = {"simulation": {"mode": "intended_realism"}}
+    for name, day, symbols in ((f"f0_{first}", first, ["Z", "A"]),
+                               (f"holdout_{holdout}", holdout, ["B", "Z"])):
+        payload = {"universe": [[str(day), [[s, {"eligible_for_bowaka_equity_bucket": True}]
+                                          for s in symbols] + [["REJECTED", {"eligible_for_bowaka_equity_bucket": False}]]]]}
+        path = tmp_path / name / "inputs.json"
+        module.write_json(path, payload)
+        module.write_json(path.parent / "manifest.json", {"schema_version": 1,
+            "checksums": {"inputs.json": hashlib.sha256(path.read_bytes()).hexdigest()}})
+    assert module._prepared_symbols(cfg, plan, tmp_path) == ["A", "B", "Z"]
+    path.write_text("{}")
+    with pytest.raises(ValueError, match="Corrupt"):
+        module._prepared_symbols(cfg, plan, tmp_path)
+    with pytest.raises(ValueError, match="uncapped"):
+        module._prepared_symbols({"simulation": {"mode": "smoke_fixture"}}, plan, tmp_path)

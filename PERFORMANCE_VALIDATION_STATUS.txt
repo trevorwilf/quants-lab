@@ -22,7 +22,9 @@ Completed:
   Both arms have zero robust_ok and zero qualified finalists. The saved
   winners are fallback rankings, not promotion-ready trading strategies.
 - Non-Numba unit/parity/selected offline integration suite:
-  1791 passed, 1 skipped, 3 deselected, 14 warnings in 213.65 seconds.
+  Final pass after telemetry correction: 1792 passed, 1 skipped,
+  3 deselected, 15 warnings in 113.14 seconds.
+  Report: artifacts/performance_release/20261026/nonnumba_tests.xml
 - Additional offline holdout/cache/matrix integration tests:
   23 passed, 2 skipped, 4 deselected, 8 warnings in 84.02 seconds.
 - Real PostgreSQL/two-spawned-worker tests with shared preparation off and
@@ -31,7 +33,11 @@ Completed:
   reported as 8): worker counts now observe only local outcome callbacks.
   Trial allocation, sampler seeds/settings and scheduling remain unchanged.
   The test database was ephemeral, synthetic-only and network-isolated.
-- Warm benchmark fixture / replay comparator checks: 4 passed. The fixture
+- Warm benchmark fixture / replay comparator checks: 5 passed (latest).
+  The single-fold benchmark retains the original full-window symbol set,
+  recovered from checksummed PIT inputs and verified against the preparation
+  identity; it never narrows preflight coverage or repeats the cold PIT build.
+  The fixture
   is identity/checksum checked and every substituted preparation function
   is restored before any backtest is timed. Full end-to-end fidelity replays
   do not use this benchmark fixture.
@@ -48,10 +54,16 @@ In progress (NOT a release approval):
 
 Execution environment:
 - Docker was initially stopped; restore that state when work finishes.
-- XMRig was already stopped; keep it stopped for multithreaded work and
-  do not restart it automatically.
+- The initial exact-name XMRig checks missed xmrig_6.26.0_Custome.exe.
+  PID 83652 was explicitly stopped after identifying it at approximately
+  23:36 UTC. Check all process names matching ^xmrig.*\.exe$ going forward.
+  Keep it stopped for multithreaded work; do not restart automatically.
+  Earlier concurrent preparation timings are not controlled benchmarks.
 - Production containers remain stopped. Validation is network-isolated;
   production lake/matrices and original source snapshot are read-only.
+- Runtime matches the original production image/container: Python 3.12.13,
+  NumPy 2.2.6, pandas 3.0.1, Numba 0.61.2. The production container has no
+  changes to those environment packages relative to its base image.
 - Full data output volume: bowaka_perf_validation_20261026 (/validation).
   Baseline replay: /validation/baseline/replay
   Non-Numba replay: /validation/nonnumba/replay

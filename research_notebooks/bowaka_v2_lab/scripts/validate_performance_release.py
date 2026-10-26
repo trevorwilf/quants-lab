@@ -134,6 +134,41 @@ def _canonical(value):
     return value
 
 
+def _prepared_symbols(cfg, plan, root):
+    """Recover the full uncapped PIT union from verified preparation metadata.
+
+    The selected fold's load_preparation subsequently checks this exact symbol
+    list against its original identity. No coverage or freshness gate is waived.
+    """
+    explicit = (cfg.get("universe") or {}).get("symbols")
+    if explicit:
+        return [str(s) for s in explicit]
+    preflight = (cfg.get("optuna") or {}).get("preflight") or {}
+    if (cfg["simulation"]["mode"] != "intended_realism"
+            or preflight.get("research_waiver_capped_symbols")):
+        raise ValueError("Prepared-symbol recovery requires an uncapped PIT universe")
+    from bowaka_v2_lab.optuna.calendar_sessions import calendar_sessions_half_open
+    windows = [(f"f{i}_{s.val_start}", s.val_start, s.val_end) for i, s in enumerate(plan.splits)]
+    windows.append((f"holdout_{plan.final_holdout_start}", plan.final_holdout_start, plan.final_holdout_end))
+    union = set()
+    for fold_id, first, last in windows:
+        folder = Path(root) / fold_id
+        manifest = json.loads((folder / "manifest.json").read_text())
+        raw = (folder / "inputs.json").read_bytes()
+        if (manifest.get("schema_version") != 1 or hashlib.sha256(raw).hexdigest()
+                != manifest.get("checksums", {}).get("inputs.json")):
+            raise ValueError("Corrupt prepared symbol metadata")
+        universe = json.loads(raw)["universe"]
+        expected = [str(s) for s in calendar_sessions_half_open(first, last)]
+        if [day for day, _records in universe] != expected:
+            raise ValueError("Prepared symbol metadata does not cover the full window")
+        union.update(symbol for _day, records in universe for symbol, record in records
+                     if record["eligible_for_bowaka_equity_bucket"])
+    if not union:
+        raise ValueError("Prepared PIT union is empty; cannot use a vacuous benchmark")
+    return sorted(union)
+
+
 def replay(args):
     import random
     import uuid
@@ -153,10 +188,17 @@ def replay(args):
         full_end=wr._to_date(cfg["backtest"]["end_date"]), train_months=wf["train_months"],
         val_months=wf["val_months"], final_holdout_months=wf["final_holdout_months"],
         step_months=wf.get("step_months"))
+    lake = resolve_lake_root(cfg)
+    symbol_started = time.perf_counter()
+    prepared_root = args.prepared_fixture or (args.out / "shared_inputs" if args.shared else None)
+    symbols = (_prepared_symbols(cfg, plan, prepared_root) if prepared_root else
+               wr._resolve_symbols(cfg, cfg["market_data"], sim_mode=cfg["simulation"]["mode"], plan=plan))
+    symbol_seconds = time.perf_counter() - symbol_started
+    print(json.dumps({"symbol_resolution_complete": args.variant, "seconds": symbol_seconds,
+                      "symbols": len(symbols), "prepared_inputs": bool(prepared_root)}), flush=True)
+    # Resolve against the ORIGINAL full plan even for a one-fold benchmark.
     if args.fold_index is not None:
         plan = replace(plan, splits=(plan.splits[args.fold_index],))
-    lake = resolve_lake_root(cfg)
-    symbols = wr._resolve_symbols(cfg, cfg["market_data"], sim_mode=cfg["simulation"]["mode"], plan=plan)
     paths = BowakaV2Paths.from_config(cfg, repo_root=wr._REPO_ROOT)
     guard = HoldoutGuard(plan.final_holdout_start, plan.final_holdout_end)
     kwargs = dict(lake_root=lake, feed=cfg["market_data"]["feed"], symbols=symbols,
@@ -224,6 +266,7 @@ def replay(args):
             raise RuntimeError("Vacuous no-trade replay cannot pass the release gate")
         write_json(replay_root / "summary.json", {"status": "ok", "variant": args.variant,
             "shared": args.shared, "prep_seconds": prep_seconds, "records": records,
+            "symbol_resolution_seconds": symbol_seconds,
             "preparation_fixture": str(args.prepared_fixture) if args.prepared_fixture else None,
             "counters": counters.snapshot(),
             "peak_parent_rss_gib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024**2,
