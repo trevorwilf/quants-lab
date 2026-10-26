@@ -502,6 +502,7 @@ class OptunaConfig(_StrictBase):
     #: Random-sampling trials before TPE-guided search begins. None -> sampler default.
     n_startup_trials: Optional[int] = None
     study_name_prefix: str = "bowaka_v2"
+    study_name_suffix: str = Field(default="", pattern=r"^[A-Za-z0-9_-]*$")
     cost_stress: Literal["base", "conservative", "severe"] = "conservative"
     #: Speedup report §5.1 / §11.2 Phase 1 — opt-in fast path: when set to
     #: ``"objective_minimal"`` the per-trial fold backtests skip every disk

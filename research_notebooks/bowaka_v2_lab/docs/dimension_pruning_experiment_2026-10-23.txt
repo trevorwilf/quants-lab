@@ -1,0 +1,76 @@
+First dimension-pruning experiment: October 23-25, 2026
+
+Question
+Does removing two inactive tuning dimensions improve search efficiency without
+changing the strategy's trading rules? This is a research comparison, not a
+promotion or a decision to remove market features.
+
+Arms (sequential, baseline first)
+  baseline30: existing 30-parameter search.
+  reduced28: freeze sizing.target_risk_dollars and exits.time_stop.exit_time
+             at the values in the baseline config.
+  Each: 5000 trials, 500 startup trials, 128 finalists, existing worker budget,
+        same seed, SIP feed, fast_realism mode, same resolved dates and folds.
+  No signal-fade, risk-policy, execution-filter, or signal-threshold removal.
+
+Evidence
+  compute_target_notional does not consume target_risk_dollars.
+  Both exit walkers disable the intraday time stop under fast_realism.
+  Unit checks cover sizing with static/compounded bankrolls and all four exit
+  times, in both numpy and pandas walkers, with active smoke-mode controls.
+
+Launch
+  Existing Friday refresh task: October 23 at 18:30 America/Denver.
+  Refresh and matrix rebuild stay unchanged. The existing study launcher selects
+  scripts/run_dimension_pruning_experiment.py only on October 23-25, inclusive.
+  Outside that window it runs the regular notebook. Machine must be on with the
+  scheduled task's interactive Windows account logged in.
+  No experiment is started by preparing this change.
+
+Isolation and failure behavior
+  Resolve the data window once; reuse the same matrix and lake for both arms.
+  Unique study suffixes prevent resuming the baseline as the reduced study.
+  Exclusive timestamped output directory prevents accidental overwrite/restart.
+  Both configurations pass readiness before either search begins. PostgreSQL
+  connectivity is required. Existing study guard recognizes the experiment
+  process even between arms; no refresh/rebuild should overlap it.
+  Record working-tree source hashes and reject source/config changes mid-run.
+  A failed readiness check, notebook, or finalist sweep fails the workload;
+  normal miner/Docker lifecycle cleanup still runs through the existing wrapper.
+  Never deploy generated candidate YAMLs automatically.
+
+Outputs
+  artifacts/dimension_pruning/<timestamp>/experiment.json
+  artifacts/dimension_pruning/<timestamp>/baseline30/
+  artifacts/dimension_pruning/<timestamp>/reduced28/
+  Each arm has config.yml, executed.ipynb, optuna results and a separate
+  topn_robustness report/JSON/candidate YAMLs. Existing topn outputs are preserved.
+  experiment.json records completion, exact studies, budgets, source hashes and
+  reduced-minus-baseline best objective after checking dataset/code/fold/seed
+  and budget agreement. Partial failure remains visible in that manifest.
+
+Review criteria
+  First verify comparability and successful completion of both arms.
+  Compare per-fold trade counts, returns, drawdowns, objective penalties,
+  finalist robustness and wall-clock cost, not merely the best objective.
+  Inspect results with weak quote coverage separately. Keep fast_realism's
+  limitations visible. No profitability or deployment conclusion follows from
+  the experiment passing technical checks.
+  Existing holdout data have been inspected previously. These holdout comparisons
+  are development evidence, not a fresh unbiased final validation.
+  A single paired run and shared seed do not establish search stability; any
+  material performance claim needs repeat seeds or additional independent data.
+  Freeze additional dimensions only after reviewing this comparison and the
+  historical per-study/per-fold importance analysis.
+
+Budget
+  Two full searches/sweeps instead of one. The previous single run took about
+  18.3 hours; roughly twice that is a planning estimate, not a guarantee. The
+  existing scheduled study task has a 100-hour limit and the miner is paused
+  for the complete paired workload when it was running beforehand.
+
+Rollback before launch
+  Remove the dated pruningWeekend branch in root run_weekly_study.ps1 to restore
+  its normal single-notebook command. The original _fastrealism_study.yml is
+  unchanged. Do not alter source/configuration or refresh the lake while a paired
+  experiment is in progress.

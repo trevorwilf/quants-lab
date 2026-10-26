@@ -33,6 +33,7 @@ from .backfill import (
     fetch_daily_bars,
     fetch_minute_bars,
     fetch_quotes,
+    fetch_quotes_and_fine,
     fetch_quotes_fine,
     fetch_trades,
     find_and_load_dotenv,
@@ -257,15 +258,30 @@ def run_configured_backfill(
         minute_stats = fetch_minute_bars(bcfg, targets, log, limiter, bars_fetcher=bars_fetcher)
     # SIP NBBO quotes — required for intended_realism (quote-aware fills/exits +
     # the quote-coverage gate). IEX quotes are partial-tape and unused by realism.
+    # The normal weekly run downloads one raw stream for both products. Explicit
+    # distinct injected fetchers retain their independent behavior (including
+    # when only one is supplied); single-stage modes keep their original path.
+    shared_quotes = (
+        not _only and quotes_cfg.get("enabled", False) and quotes_fine_cfg.get("enabled", False)
+        and quotes_fetcher is quotes_fine_fetcher
+    )
     if quotes_cfg.get("enabled", False):
         if feed != "sip":
             log.warning("quotes.enabled with feed=%s — IEX quotes are partial-tape and are "
                         "NOT used by intended_realism; SIP is the intended feed.", feed)
         if targets is not None and len(targets) > 0:
-            quote_stats = fetch_quotes(
-                bcfg, targets, log, limiter, quotes_fetcher=quotes_fetcher,
-                batch_size=int(quotes_cfg.get("batch_size_symbols", 25)),
-            )
+            if shared_quotes:
+                quote_stats, quotes_fine_stats = fetch_quotes_and_fine(
+                    bcfg, targets, log, limiter, quotes_fetcher=quotes_fetcher,
+                    batch_size=min(int(quotes_cfg.get("batch_size_symbols", 25)),
+                                   int(quotes_fine_cfg.get("batch_size_symbols", 25))),
+                    samples_per_minute=quotes_fine_cfg.get("samples_per_minute"),
+                )
+            else:
+                quote_stats = fetch_quotes(
+                    bcfg, targets, log, limiter, quotes_fetcher=quotes_fetcher,
+                    batch_size=int(quotes_cfg.get("batch_size_symbols", 25)),
+                )
         else:
             log.warning("quotes.enabled but no (symbol, session) targets — enable "
                         "minute_bars (quotes use its universe).")
@@ -291,11 +307,12 @@ def run_configured_backfill(
         if feed != "sip":
             log.warning("quotes_fine.enabled with feed=%s — fine NBBO is intended for SIP.", feed)
         if targets is not None and len(targets) > 0:
-            quotes_fine_stats = fetch_quotes_fine(
-                bcfg, targets, log, limiter, quotes_fetcher=quotes_fine_fetcher,
-                batch_size=int(quotes_fine_cfg.get("batch_size_symbols", 25)),
-                samples_per_minute=quotes_fine_cfg.get("samples_per_minute"),
-            )
+            if not shared_quotes:
+                quotes_fine_stats = fetch_quotes_fine(
+                    bcfg, targets, log, limiter, quotes_fetcher=quotes_fine_fetcher,
+                    batch_size=int(quotes_fine_cfg.get("batch_size_symbols", 25)),
+                    samples_per_minute=quotes_fine_cfg.get("samples_per_minute"),
+                )
         else:
             log.warning("quotes_fine.enabled but no (symbol, session) targets — enable "
                         "minute_bars (quotes_fine use its universe).")

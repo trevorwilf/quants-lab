@@ -415,12 +415,24 @@ def make_alpaca_assets_fetcher(cfg: BackfillConfig) -> Callable[[], Iterable[Any
 
     def _fetch() -> Iterable[Any]:
         from alpaca.trading.client import TradingClient
-        from alpaca.trading.enums import AssetClass, AssetStatus
+        from alpaca.trading.enums import AssetClass, AssetExchange, AssetStatus
+        from alpaca.trading.models import Asset
         from alpaca.trading.requests import GetAssetsRequest
+        from pydantic import TypeAdapter
 
-        trading = TradingClient(api_key=cfg.api_key, secret_key=cfg.api_secret, paper=cfg.paper)
+        # Alpaca started returning TXSE before its released SDK recognized it
+        # (upstream alpaca-py#826). Validate the raw response with only that enum
+        # addition; preserve every other Asset field check and the downstream
+        # allowed_exchanges filter. Keep this in source so container recreation
+        # cannot undo the fix, and do not mutate the SDK's global models.
+        class BackfillAsset(Asset):
+            exchange: AssetExchange | Literal["TXSE"]
+
+        trading = TradingClient(
+            api_key=cfg.api_key, secret_key=cfg.api_secret, paper=cfg.paper, raw_data=True
+        )
         req = GetAssetsRequest(asset_class=AssetClass.US_EQUITY, status=AssetStatus.ACTIVE)
-        return trading.get_all_assets(req)
+        return TypeAdapter(list[BackfillAsset]).validate_python(trading.get_all_assets(req))
 
     return _fetch
 
@@ -648,6 +660,34 @@ def _flush_accumulated_months(
         stats["months_written"] += 1
 
 
+def _covered_target_sessions(
+    targets: pd.DataFrame,
+    target_for: Callable[[str, int, int], Path],
+) -> dict[str, set[date]]:
+    """Read only each symbol's requested months, retaining date-level resume.
+
+    Partition existence alone is not coverage: a month can contain just some
+    sessions. Missing/unreadable files remain pending, as in the full-tree scan.
+    ``targets`` has already been normalized to Python dates and string symbols.
+    """
+    covered: dict[str, set[date]] = {}
+    for sym, group in targets.groupby("symbol"):
+        dates: set[date] = set()
+        months = {(sess.year, sess.month) for sess in group["session_date"]}
+        for year, month in sorted(months):
+            path = target_for(sym, year, month)
+            if not path.is_file():
+                continue
+            try:
+                ts = pd.to_datetime(
+                    pd.read_parquet(path, columns=["timestamp"])["timestamp"], utc=True)
+                dates.update(ts.dt.date.unique())
+            except Exception:  # noqa: BLE001
+                continue
+        covered[sym] = dates
+    return covered
+
+
 def fetch_quotes(
     cfg: BackfillConfig,
     targets: pd.DataFrame,
@@ -679,20 +719,10 @@ def fetch_quotes(
     tdf["session_date"] = pd.to_datetime(tdf["session_date"]).dt.date
     tdf["symbol"] = tdf["symbol"].astype(str)
 
-    covered: dict[str, set] = {}
-    if cfg.resume:
-        for sym in tdf["symbol"].unique():
-            sym_dir = _layout.quotes_symbol_dir(cfg.lake_root, sym, feed=cfg.feed)
-            dates: set = set()
-            if sym_dir.is_dir():
-                for f in sym_dir.rglob("part.parquet"):
-                    try:
-                        ts = pd.to_datetime(
-                            pd.read_parquet(f, columns=["timestamp"])["timestamp"], utc=True)
-                        dates |= set(ts.dt.date.unique())
-                    except Exception:  # noqa: BLE001
-                        continue
-            covered[sym] = dates
+    def _quote_target(sym: str, year: int, month: int) -> Path:
+        return _layout.quotes_path(cfg.lake_root, sym, year, month, feed=cfg.feed)
+
+    covered = _covered_target_sessions(tdf, _quote_target) if cfg.resume else {}
 
     pairs_by_session: dict[date, list[str]] = {}
     for sess, group in tdf.groupby("session_date"):
@@ -707,9 +737,6 @@ def fetch_quotes(
     # in its own UTC month, so once the loop crosses into a new month all earlier
     # months are complete and are written immediately. Byte-identical to a single
     # end-of-run flush; only the timing differs.
-    def _quote_target(sym: str, year: int, month: int) -> Path:
-        return _layout.quotes_path(cfg.lake_root, sym, year, month, feed=cfg.feed)
-
     _workers = max(1, int(os.environ.get("QUOTE_FETCH_WORKERS", "16")))
     accumulated: dict[tuple, list[pd.DataFrame]] = {}
     prev_month: tuple | None = None
@@ -955,20 +982,10 @@ def fetch_trades(
     tdf["session_date"] = pd.to_datetime(tdf["session_date"]).dt.date
     tdf["symbol"] = tdf["symbol"].astype(str)
 
-    covered: dict[str, set] = {}
-    if cfg.resume:
-        for sym in tdf["symbol"].unique():
-            sym_dir = _layout.trades_symbol_dir(cfg.lake_root, sym, feed=cfg.feed)
-            dates: set = set()
-            if sym_dir.is_dir():
-                for f in sym_dir.rglob("part.parquet"):
-                    try:
-                        ts = pd.to_datetime(
-                            pd.read_parquet(f, columns=["timestamp"])["timestamp"], utc=True)
-                        dates |= set(ts.dt.date.unique())
-                    except Exception:  # noqa: BLE001
-                        continue
-            covered[sym] = dates
+    def _trade_target(sym: str, year: int, month: int) -> Path:
+        return _layout.trades_path(cfg.lake_root, sym, year, month, feed=cfg.feed)
+
+    covered = _covered_target_sessions(tdf, _trade_target) if cfg.resume else {}
 
     pairs_by_session: dict[date, list[str]] = {}
     for sess, group in tdf.groupby("session_date"):
@@ -977,9 +994,6 @@ def fetch_trades(
         stats["pairs_skipped_resume"] += len(syms) - len(pending)
         if pending:
             pairs_by_session[sess] = pending
-
-    def _trade_target(sym: str, year: int, month: int) -> Path:
-        return _layout.trades_path(cfg.lake_root, sym, year, month, feed=cfg.feed)
 
     _workers = max(1, int(os.environ.get("TRADE_FETCH_WORKERS", "16")))
     # Periodic flush to BOUND peak RAM. Raw trades are large — a whole month can be
@@ -1132,20 +1146,10 @@ def fetch_quotes_fine(
     tdf["session_date"] = pd.to_datetime(tdf["session_date"]).dt.date
     tdf["symbol"] = tdf["symbol"].astype(str)
 
-    covered: dict[str, set] = {}
-    if cfg.resume:
-        for sym in tdf["symbol"].unique():
-            sym_dir = _layout.quotes_fine_symbol_dir(cfg.lake_root, sym, feed=cfg.feed)
-            dates: set = set()
-            if sym_dir.is_dir():
-                for f in sym_dir.rglob("part.parquet"):
-                    try:
-                        ts = pd.to_datetime(
-                            pd.read_parquet(f, columns=["timestamp"])["timestamp"], utc=True)
-                        dates |= set(ts.dt.date.unique())
-                    except Exception:  # noqa: BLE001
-                        continue
-            covered[sym] = dates
+    def _fine_target(sym: str, year: int, month: int) -> Path:
+        return _layout.quotes_fine_path(cfg.lake_root, sym, year, month, feed=cfg.feed)
+
+    covered = _covered_target_sessions(tdf, _fine_target) if cfg.resume else {}
 
     pairs_by_session: dict[date, list[str]] = {}
     for sess, group in tdf.groupby("session_date"):
@@ -1154,9 +1158,6 @@ def fetch_quotes_fine(
         stats["pairs_skipped_resume"] += len(syms) - len(pending)
         if pending:
             pairs_by_session[sess] = pending
-
-    def _fine_target(sym: str, year: int, month: int) -> Path:
-        return _layout.quotes_fine_path(cfg.lake_root, sym, year, month, feed=cfg.feed)
 
     _workers = max(1, int(os.environ.get("QUOTE_FINE_FETCH_WORKERS", "16")))
     accumulated: dict[tuple, list[pd.DataFrame]] = {}
@@ -1228,6 +1229,144 @@ def fetch_quotes_fine(
 
     _flush_accumulated_trade_months(accumulated, list(accumulated.keys()), _fine_target, stats)
     return stats
+
+
+def fetch_quotes_and_fine(
+    cfg: BackfillConfig,
+    targets: pd.DataFrame,
+    log: logging.Logger,
+    limiter: RateLimiter,
+    *,
+    quotes_fetcher: QuotesFetcher | None = None,
+    batch_size: int | None = None,
+    samples_per_minute: int | None = None,
+) -> tuple[dict, dict]:
+    """Produce both quote datasets from one raw download per missing pair.
+
+    Each product keeps its original sampler, schema, merge/dedup rules, counts,
+    and independent resume coverage. In particular, canonical quotes are NOT
+    derived from fine samples (their timestamp tie ordering differs). Raw ticks
+    are sampled inside each worker and discarded before the next batch; only
+    the requested outputs survive. Month-boundary flushes remain resumable.
+    """
+    products = {
+        "quotes": (
+            lambda s, y, m: _layout.quotes_path(cfg.lake_root, s, y, m, feed=cfg.feed),
+            _sample_session_nbbo,
+            _flush_accumulated_months,
+        ),
+        "quotes_fine": (
+            lambda s, y, m: _layout.quotes_fine_path(cfg.lake_root, s, y, m, feed=cfg.feed),
+            lambda ticks, sess: _sample_session_nbbo_fine(ticks, sess, samples_per_minute),
+            _flush_accumulated_trade_months,
+        ),
+    }
+    stats = {
+        name: {
+            "pairs_requested": int(0 if targets is None else len(targets)),
+            "pairs_written": 0, "pairs_skipped_resume": 0, "pairs_empty": 0,
+            "batches_failed": 0, "months_written": 0,
+        }
+        for name in products
+    }
+    if targets is None or len(targets) == 0:
+        return stats["quotes"], stats["quotes_fine"]
+    fetcher = quotes_fetcher or make_alpaca_quotes_fetcher(cfg, limiter, log)
+    bsize = int(batch_size or cfg.batch_size_symbols)
+    # Respect both stage-specific concurrency caps, without doubling requests.
+    workers = max(1, min(int(os.environ.get("QUOTE_FETCH_WORKERS", "16")),
+                         int(os.environ.get("QUOTE_FINE_FETCH_WORKERS", "16"))))
+    tdf = targets.copy()
+    tdf["session_date"] = pd.to_datetime(tdf["session_date"]).dt.date
+    tdf["symbol"] = tdf["symbol"].astype(str)
+    covered = {
+        name: _covered_target_sessions(tdf, target_for) if cfg.resume else {}
+        for name, (target_for, _, _) in products.items()
+    }
+    pending_by_session: dict[date, dict[str, set[str]]] = {}
+    for session, group in tdf.groupby("session_date"):
+        symbols = set(group["symbol"])
+        pending = {}
+        for name in products:
+            pending[name] = {s for s in symbols if session not in covered[name].get(s, set())}
+            stats[name]["pairs_skipped_resume"] += len(symbols) - len(pending[name])
+        if any(pending.values()):
+            pending_by_session[session] = pending
+
+    accumulated: dict[str, dict[tuple, list[pd.DataFrame]]] = {name: {} for name in products}
+    prev_month: tuple | None = None
+    ordered = sorted(pending_by_session.items())
+    total_sessions = len(ordered)
+    t0 = time.monotonic()
+    log.info(
+        "Stage quotes+quotes_fine (shared raw fetch): %d sessions, %d unique "
+        "(symbol,session) pairs, %d workers, batch=%d, samples_per_minute=%s",
+        total_sessions, sum(len(set.union(*p.values())) for _, p in ordered),
+        workers, bsize, samples_per_minute,
+    )
+    for sidx, (session, pending) in enumerate(ordered, start=1):
+        sess_month = (session.year, session.month)
+        if prev_month is not None and sess_month != prev_month:
+            for name, (target_for, _, flush) in products.items():
+                done = [k for k in accumulated[name] if (k[1], k[2]) < sess_month]
+                flush(accumulated[name], done, target_for, stats[name])
+                if done:
+                    log.info("%s: flushed %d sym-months on entering %04d-%02d (months_written=%d)",
+                             name, len(done), *sess_month, stats[name]["months_written"])
+        prev_month = sess_month
+        start_dt = datetime.combine(session, datetime.min.time()).replace(tzinfo=timezone.utc)
+        end_dt = start_dt + timedelta(days=1)
+        symbols = sorted(set.union(*pending.values()))
+
+        def _fetch_and_sample(batch, _s=start_dt, _e=end_dt, _sess=session, _pending=pending):
+            try:
+                ticks_acc = fetcher(batch, _s, _e)
+            except Exception as exc:  # noqa: BLE001
+                log.exception("shared quote batch failed (session %s, %d symbols): %s",
+                              _sess, len(batch), exc)
+                return None
+            out = []
+            for sym in batch:
+                raw = ticks_acc.get(sym) or []
+                ticks = pd.DataFrame(raw) if raw else None
+                if ticks is not None:
+                    ticks["timestamp"] = pd.to_datetime(ticks["timestamp"], utc=True)
+                for name, (_, sample, _) in products.items():
+                    if sym in _pending[name]:
+                        out.append((name, sym, sample(ticks, _sess) if ticks is not None else None))
+            return out
+
+        batches = list(_chunks(symbols, bsize))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            # Ordered results preserve the existing deterministic merge order.
+            for batch, sampled_batch in zip(batches, executor.map(_fetch_and_sample, batches)):
+                if sampled_batch is None:
+                    for name in products:
+                        if pending[name].intersection(batch):
+                            stats[name]["batches_failed"] += 1
+                    continue
+                for name, sym, sampled in sampled_batch:
+                    if sampled is None or sampled.empty:
+                        stats[name]["pairs_empty"] += 1
+                        continue
+                    for (year, month), group in sampled.groupby(
+                            [sampled["timestamp"].dt.year, sampled["timestamp"].dt.month]):
+                        accumulated[name].setdefault((sym, int(year), int(month)), []).append(group)
+                    stats[name]["pairs_written"] += 1
+        elapsed = time.monotonic() - t0
+        eta = (total_sessions - sidx) * elapsed / sidx
+        for name in products:
+            st = stats[name]
+            log.info(
+                "%s (shared): session %s (%d/%d) %d symbols | written=%d empty=%d skip=%d failed=%d | "
+                "elapsed=%.0fmin eta=%.0fmin",
+                name, session, sidx, total_sessions, len(pending[name]), st["pairs_written"],
+                st["pairs_empty"], st["pairs_skipped_resume"], st["batches_failed"], elapsed / 60, eta / 60,
+            )
+
+    for name, (target_for, _, flush) in products.items():
+        flush(accumulated[name], list(accumulated[name]), target_for, stats[name])
+    return stats["quotes"], stats["quotes_fine"]
 
 
 # ---------------------------------------------------------------------------
@@ -1420,19 +1559,10 @@ def fetch_minute_bars(
     tdf["session_date"] = pd.to_datetime(tdf["session_date"]).dt.date
     tdf["symbol"] = tdf["symbol"].astype(str)
 
-    covered: dict[str, set] = {}
-    if cfg.resume:
-        for sym in tdf["symbol"].unique():
-            sym_dir = _layout.minute_bars_symbol_dir(cfg.lake_root, sym, feed=cfg.feed, adjustment=MINUTE_ADJUSTMENT)
-            dates: set = set()
-            if sym_dir.is_dir():
-                for f in sym_dir.rglob("part.parquet"):
-                    try:
-                        ts = pd.to_datetime(pd.read_parquet(f, columns=["timestamp"])["timestamp"], utc=True)
-                        dates |= set(ts.dt.date.unique())
-                    except Exception:
-                        continue
-            covered[sym] = dates
+    def _minute_target(sym: str, year: int, month: int) -> Path:
+        return minute_file(cfg, sym, year, month)
+
+    covered = _covered_target_sessions(tdf, _minute_target) if cfg.resume else {}
 
     pairs_by_session: dict[date, list[str]] = {}
     for sess, group in tdf.groupby("session_date"):
@@ -1447,9 +1577,6 @@ def fetch_minute_bars(
     # UTC month, so once the loop crosses into a new month all earlier months are
     # complete and written immediately. Byte-identical to a single end-of-run
     # flush; only the timing differs.
-    def _minute_target(sym: str, year: int, month: int) -> Path:
-        return minute_file(cfg, sym, year, month)
-
     accumulated: dict[tuple, list[pd.DataFrame]] = {}
     prev_month: tuple | None = None
     for session, symbols in sorted(pairs_by_session.items()):

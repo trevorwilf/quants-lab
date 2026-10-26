@@ -48,6 +48,7 @@ def main() -> int:
     big = 0
     mid = 0
     sweep = False
+    experiment = False
     for line in out.splitlines()[1:]:
         parts = line.split(None, 1)
         if len(parts) < 2:
@@ -66,9 +67,11 @@ def main() -> int:
                 mid += 1
         if "topn_robustness_sweep" in args:
             sweep = True
+        if "run_dimension_pruning_experiment.py" in args:
+            experiment = True  # covers readiness and the gap between paired arms
 
-    active = big >= 1 or mid >= MID_COUNT or sweep
-    print(f"big_gt1.5gb={big} mid_gt0.5gb={mid} topn_sweep={sweep} -> "
+    active = big >= 1 or mid >= MID_COUNT or sweep or experiment
+    print(f"big_gt1.5gb={big} mid_gt0.5gb={mid} topn_sweep={sweep} experiment={experiment} -> "
           f"{'ACTIVE' if active else 'IDLE'}")
     return 0 if active else 1
 

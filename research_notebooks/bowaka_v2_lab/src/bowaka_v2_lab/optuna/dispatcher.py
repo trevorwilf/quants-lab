@@ -12,6 +12,7 @@ via :meth:`OptunaStudy.mark_promotion_eligible`.
 from __future__ import annotations
 
 import datetime as _dt
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -38,7 +39,8 @@ from .parallel import (
 IEX_STUDY_PREFIX = "iex__"
 
 
-def build_study_name(*, feed: str, cost_stress: str, dataset_hash: str, on_date: Optional[_dt.date] = None) -> str:
+def build_study_name(*, feed: str, cost_stress: str, dataset_hash: str, on_date: Optional[_dt.date] = None,
+                     suffix: str = "") -> str:
     """Build the canonical Optuna study name.
 
     Realism remediation 2 Phase 10 — IEX studies are auto-prefixed with
@@ -49,6 +51,10 @@ def build_study_name(*, feed: str, cost_stress: str, dataset_hash: str, on_date:
     """
     d = on_date or _dt.date.today()
     body = f"bowaka_v2_{feed}_walkforward_{cost_stress}_{dataset_hash[:8]}_{d:%Y%m%d}"
+    if suffix:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", suffix):
+            raise ValueError("study suffix must contain only letters, digits, underscores or hyphens")
+        body += "__" + suffix
     if str(feed or "").lower() == "iex":
         return f"{IEX_STUDY_PREFIX}{body}"
     return body
@@ -69,11 +75,13 @@ class OptunaStudy:
     #: configurable); now a field so the caller can thread ``run.seed`` for
     #: reproducibility while still defaulting to 1337 when unset.
     sampler_seed: int = 1337
+    study_name_suffix: str = ""
     study: Optional[optuna.Study] = None
     promotion_eligible: bool = field(default=False)
 
     def create(self) -> optuna.Study:
-        name = build_study_name(feed=self.feed, cost_stress=self.cost_stress, dataset_hash=self.dataset_hash)
+        name = build_study_name(feed=self.feed, cost_stress=self.cost_stress, dataset_hash=self.dataset_hash,
+                                suffix=self.study_name_suffix)
         self.study = optuna.create_study(
             direction="maximize",
             study_name=name,

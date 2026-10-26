@@ -265,3 +265,65 @@ def test_repo_backfill_config_is_valid(repo_root):
     cfg = load_backfill_config(repo_root / "config" / "marketdata_backfill.yml")
     assert cfg["feed"] in ("iex", "sip")
     assert "start_date" in cfg
+
+
+@pytest.mark.parametrize("injected", [False, True])
+def test_runner_shares_raw_quotes_and_preserves_counts(tmp_path, monkeypatch, injected):
+    from bowaka_common.marketdata import backfill as bf
+
+    calls = []
+    factories = []
+
+    def fetcher(batch, start, end):
+        calls.append(tuple(batch))
+        return _fake_quotes_fine(batch, start, end)
+
+    def factory(*args):
+        factories.append(True)
+        return fetcher
+
+    monkeypatch.setattr(bf, "make_alpaca_quotes_fetcher", factory)
+    kwargs = {"quotes_fetcher": fetcher, "quotes_fine_fetcher": fetcher} if injected else {}
+    cfg = _config(
+        feed="sip",
+        minute_bars={"enabled": True, "policy": "explicit", "symbols": ["AAA", "BBB"]},
+        quotes={"enabled": True, "batch_size_symbols": 2},
+        quotes_fine={"enabled": True, "batch_size_symbols": 1, "samples_per_minute": 4},
+        trades={"enabled": True},
+    )
+    counts = run_configured_backfill(cfg, lake_root=tmp_path, bars_fetcher=_fake_bars,
+                                     trades_fetcher=_fake_trades, **kwargs)["counts"]
+    pairs = counts["quotes"]["pairs_written"]
+    assert pairs > 0 and len(calls) == pairs  # ONE batch per pair, not two passes
+    assert all(len(batch) == 1 for batch in calls)  # respects smaller stage batch size
+    assert len(factories) == (0 if injected else 1)
+    assert counts["quotes_fine"]["pairs_written"] == counts["trades"]["pairs_written"] == pairs
+    canonical = pd.read_parquet(layout.quotes_path(tmp_path, "AAA", 2024, 9, feed="sip"))
+    fine = pd.read_parquet(layout.quotes_fine_path(tmp_path, "AAA", 2024, 9, feed="sip"))
+    assert "bid_exchange" not in canonical.columns and "bid_exchange" in fine.columns
+    assert len(fine) > len(canonical)  # fine sampling was passed through
+
+
+@pytest.mark.parametrize("injected", ["both", "canonical_only", "fine_only"])
+def test_runner_preserves_distinct_injected_quote_sources(tmp_path, monkeypatch, injected):
+    from bowaka_common.marketdata import backfill as bf, runner
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("distinct sources must not share a download")
+
+    monkeypatch.setattr(runner, "fetch_quotes_and_fine", unexpected)
+    # The non-injected product still uses its default factory, not the other
+    # product's explicitly supplied source.
+    default = _fake_quotes_fine if injected == "canonical_only" else _fake_quotes
+    monkeypatch.setattr(bf, "make_alpaca_quotes_fetcher", lambda *args: default)
+    kwargs = {}
+    if injected != "fine_only":
+        kwargs["quotes_fetcher"] = _fake_quotes
+    if injected != "canonical_only":
+        kwargs["quotes_fine_fetcher"] = _fake_quotes_fine
+    cfg = _config(quotes={"enabled": True}, quotes_fine={"enabled": True})
+    result = run_configured_backfill(cfg, lake_root=tmp_path, bars_fetcher=_fake_bars, **kwargs)
+    assert result["counts"]["quotes"]["pairs_written"] > 0
+    assert result["counts"]["quotes_fine"]["pairs_written"] > 0
+    fine = pd.read_parquet(layout.quotes_fine_path(tmp_path, "AAA", 2024, 9, feed="iex"))
+    assert "bid_exchange" in fine.columns

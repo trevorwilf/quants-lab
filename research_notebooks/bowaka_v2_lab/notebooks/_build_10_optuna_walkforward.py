@@ -55,6 +55,7 @@ def main() -> None:
             "# fast_realism). Set RESCORE_MODE='intended_realism' only if/when IR is feasible.\n"
             'N_FINALISTS = 128         # finalists carried into the robustness + holdout stage\n'
             'RESCORE_MODE = None       # re-score finalists under this mode; None -> search mode (fast_realism)\n'
+            'TOPN_OUTPUT_PATH = None  # optional isolated experiment report destination\n'
         )},
         {"type": 'markdown', "source": (
             '# 10 - Walk-Forward Optuna\n'
@@ -151,10 +152,10 @@ def main() -> None:
             'JOBS = None          # parallel workers; None -> min(TOP_N, cpu-2)\n'
             '# Which study: None -> auto-detect the most recent walk-forward study in storage\n'
             '# (the one cell 4 just produced). Set a name to target a specific finished study.\n'
-            'STUDY_NAME = None\n'
+            'STUDY_NAME = result["study_name"]  # always evaluate this notebook\'s study\n'
             '\n'
             '_script = "research_notebooks/bowaka_v2_lab/scripts/topn_robustness_sweep.py"\n'
-            '_out = "research_notebooks/bowaka_v2_lab/artifacts/optuna/topn_robustness.md"\n'
+            '_out = TOPN_OUTPUT_PATH or "research_notebooks/bowaka_v2_lab/artifacts/optuna/topn_robustness.md"\n'
             '# Stage 1 (SELECTION): the RESOLVED config the study ran against (same plan / lake\n'
             '# / lineage) — used to pick + rank the finalists from that study.\n'
             '_cfg = resolved.path  # noqa: F821 (resolved is defined in the lake-probe cell above)\n'
@@ -204,6 +205,7 @@ def main() -> None:
             '            print("exported config YAML:", _y)\n'
             '    else:\n'
             '        print(f"\\nsweep exited with code {_proc.returncode} — see the output above.")\n'
+            '        raise RuntimeError("Finalist sweep failed or did not produce its report")\n'
             'else:\n'
             "    print('Top-N robustness sweep skipped (RUN_TOPN_SWEEP=False; e.g. the papermill smoke test).')\n"
         )},

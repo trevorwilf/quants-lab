@@ -2365,6 +2365,7 @@ def run_walkforward_study(
         n_jobs=jobs,
         n_startup_trials=startup,
         sampler_seed=seed,  # L16: thread run.seed into the TPE sampler (was hard-coded 1337)
+        study_name_suffix=str(optuna_cfg.get("study_name_suffix") or ""),
     )
     study.create()
 

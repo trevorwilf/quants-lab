@@ -5,6 +5,11 @@
   xmrig arbitration: stop the miner for the study, restart it when the run ends.
 
 .DESCRIPTION
+  October 23-25, 2026: run the paired 30-vs-28 dimension experiment instead of
+  the single notebook. Each arm gets 5000 trials, 500 startup trials, 128 finalists,
+  and separate study/output identities. See scripts/run_dimension_pruning_experiment.py
+  under bowaka_v2_lab. The standard workflow resumes after this date window.
+
   Started by scheduled_weekly_refresh.ps1 STEP 6 via the ON-DEMAND scheduled task
   'bowaka_v2 weekly study run'. It MUST run as its own scheduled task, not as a
   child of the weekly wrapper: Task Scheduler kills the whole process tree of a
@@ -64,6 +69,13 @@ $labDir   = "/quants-lab/research_notebooks/bowaka_v2_lab"
 $nbIn     = "$labDir/notebooks/10_optuna_walkforward.ipynb"
 $nbOutRel = "research_notebooks/bowaka_v2_lab/notebooks/runs/10_optuna_walkforward_$ts.ipynb"
 $nbOut    = "/quants-lab/$nbOutRel"
+# One-weekend experiment. Later weekends retain the normal notebook workflow.
+$pruningWeekend = (Get-Date).Date -ge [datetime]'2026-10-23' -and (Get-Date).Date -lt [datetime]'2026-10-26'
+$workloadCommand = "/opt/conda/envs/quants-lab/bin/papermill `"$nbIn`" `"$nbOut`" -k python3 --cwd `"$labDir`" --log-output --autosave-cell-every 30"
+if ($pruningWeekend) {
+    $nbOutRel = "research_notebooks/bowaka_v2_lab/artifacts/dimension_pruning/$ts"
+    $workloadCommand = "/opt/conda/envs/quants-lab/bin/python scripts/run_dimension_pruning_experiment.py --run-id $ts"
+}
 $composeFile = Join-Path $repo "quantslab_desktop_compose.yaml"
 $lifecycleScript = Join-Path $repo "scripts\windows_docker_lifecycle.ps1"
 $lifecycleStatePath = Join-Path $repo "WEEKLY_DOCKER_LIFECYCLE.json"
@@ -288,7 +300,7 @@ Log "xmrig ($procName): $(if ($xmrigWasRunning) { 'RUNNING (pid ' + (($xmrigProc
 
 if ($DryRun) {
     Log "(DryRun) Would $(if ($xmrigWasRunning) {'stop xmrig, '} )launch papermill:"
-    Log "(DryRun)   $nbIn -> $nbOut (kernel python3, notebook defaults: 5000 trials + Top-N sweep)"
+    Log "(DryRun)   $workloadCommand (pruningWeekend=$pruningWeekend)"
     Log "=== run_weekly_study end (DryRun) ==="
     $phdOutcome = "dry-run"
     $phdSummary = "Bowaka weekly long study dry run completed without launching the workload."
@@ -320,10 +332,10 @@ $inner = @"
 set -euo pipefail
 export MARKET_DATA_ROOT=/opt/market_data_cache
 cd $labDir
-/opt/conda/envs/quants-lab/bin/papermill "$nbIn" "$nbOut" -k python3 --cwd "$labDir" --log-output --autosave-cell-every 30
+$workloadCommand
 "@
 $inner = $inner -replace "`r", ""
-Log "Launching papermill: $nbIn -> $nbOut (notebook defaults; open the dated copy in Jupyter to watch progress)"
+Log "Launching weekly workload (pruningWeekend=$pruningWeekend): $workloadCommand"
 Log "Watch live: http://127.0.0.1:8888/lab/tree/$nbOutRel  (READ-ONLY: use File > Reload Notebook from Disk to refresh; do NOT save from Jupyter -- papermill owns the file). Long cells autosave partial output every ~30s; cell prints also stream into this log."
 $code = 1
 try {
