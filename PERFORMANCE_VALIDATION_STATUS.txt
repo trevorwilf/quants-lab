@@ -97,7 +97,30 @@ Completed:
   full-window preparation tests: 6 passed in 5.34 seconds.
 
 Next gates:
-- Merge/smoke verification, then Numba full-data tests last.
+- Non-Numba changes were fast-forward merged to dev at 383f215.
+  Merged notebook-10 readiness check passed contract parity, stale-flag and
+  all 64 validation-session freshness checks. Database connectivity was
+  deliberately not tested against production; isolated synthetic PostgreSQL
+  spawned-worker tests had already passed. All five matrix-source SHA-256
+  values remained byte-identical, so no non-Numba rebuild was necessary.
+- Numba remains off in dev while its final full-data gates run.
+  Candidate branch: perf/bowaka-numba-gate-20261026. A fresh Git checkout at
+  8afa867 supplies the runtime source bytes, avoiding LF/CRLF freshness drift
+  when the validated code is eventually checked out in the main worktree.
+- Mandatory compiled Numba/adversarial/synthetic matrix checks: 57 passed
+  in 12.54 seconds. Fallback execution was not accepted as compiled evidence.
+- Full candidate offline unit/parity/selected integration regression:
+  1818 passed, 1 skipped, 8 deselected, 14 warnings in 120.22 seconds.
+  An initial run had 4 artifact-write failures on a read-only mount; the clean
+  rerun used a writable tmpfs artifact directory with source still read-only.
+- Sequential real-session matrix build, 2025-02-24, one worker:
+  1633 symbols x 346 scans; OFF 240.507 seconds, ON 11.345 seconds (21.199x).
+  ON executed 1630 compiled kernel calls. Every one of 11,886,953 compared
+  values matched exactly (maximum absolute error zero). This is one session
+  in OFF-then-ON order after ordinary PIT warm-up, not a full-run projection.
+- Full validation matrix comparison passed: 64 sessions, 830,330,395 values,
+  maximum absolute error zero; all required arrays and metadata compared.
+  Holdout-matrix comparison and full fixed-parameter trading replay pending.
 
 Execution environment:
 - Docker was initially stopped; restore that state when work finishes.
@@ -119,5 +142,6 @@ Execution environment:
   the corrected replay output roots include the required bowaka_v2_lab.
 - /validation/off contains an intentionally stopped, INCOMPLETE pure-Python
   matrix build. It must never be treated as a verified complete matrix.
-- No production source, matrix, optimization database or bot config has
-  been promoted by this checkpoint. Unrelated main-worktree edits remain.
+- Non-Numba source is promoted at 383f215. Production matrices, optimization
+  database and live bot configuration are untouched. Unrelated main-worktree
+  edits remain preserved. Numba is not yet promoted or enabled.
