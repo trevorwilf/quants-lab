@@ -45,7 +45,7 @@ def test_canonicalization_only_excludes_forensic_fingerprints():
         "trades": [{"position_id": "a", "qty": 3, "price": 1.5, "scan_timestamp": "stable"}]}
 
 
-def test_prepared_symbols_preserve_full_uncapped_union_and_reject_corruption(tmp_path):
+def test_prepared_symbols_preserve_full_uncapped_union_and_reject_corruption(tmp_path, monkeypatch):
     module = _module("validate_performance_release")
     first, holdout, end = (dt.date(2024, 1, day) for day in (2, 3, 4))
     plan = SimpleNamespace(splits=[SimpleNamespace(val_start=first, val_end=holdout)],
@@ -63,5 +63,6 @@ def test_prepared_symbols_preserve_full_uncapped_union_and_reject_corruption(tmp
     path.write_text("{}")
     with pytest.raises(ValueError, match="Corrupt"):
         module._prepared_symbols(cfg, plan, tmp_path)
-    with pytest.raises(ValueError, match="uncapped"):
-        module._prepared_symbols({"simulation": {"mode": "smoke_fixture"}}, plan, tmp_path)
+    from bowaka_v2_lab.optuna import walkforward_runner
+    monkeypatch.setattr(walkforward_runner, "_resolve_symbols", lambda *args, **kwargs: ["ORIGINAL_PROBE"])
+    assert module._prepared_symbols({"simulation": {"mode": "fast_realism"}}, plan, tmp_path) == ["ORIGINAL_PROBE"]

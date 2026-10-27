@@ -135,10 +135,12 @@ def _canonical(value):
 
 
 def _prepared_symbols(cfg, plan, root):
-    """Recover the full uncapped PIT union from verified preparation metadata.
+    """Preserve the original mode's preflight symbols for a warm replay.
 
-    The selected fold's load_preparation subsequently checks this exact symbol
-    list against its original identity. No coverage or freshness gate is waived.
+    Intended-realism's full PIT union comes from verified preparation metadata;
+    other modes retain their original inexpensive lake-symbol probe. The selected
+    fold's load_preparation checks the exact list against its original identity.
+    No coverage or freshness gate is waived or changed.
     """
     explicit = (cfg.get("universe") or {}).get("symbols")
     if explicit:
@@ -146,7 +148,9 @@ def _prepared_symbols(cfg, plan, root):
     preflight = (cfg.get("optuna") or {}).get("preflight") or {}
     if (cfg["simulation"]["mode"] != "intended_realism"
             or preflight.get("research_waiver_capped_symbols")):
-        raise ValueError("Prepared-symbol recovery requires an uncapped PIT universe")
+        from bowaka_v2_lab.optuna.walkforward_runner import _resolve_symbols
+        return _resolve_symbols(cfg, cfg.get("market_data") or {},
+                                sim_mode=cfg["simulation"]["mode"], plan=plan)
     from bowaka_v2_lab.optuna.calendar_sessions import calendar_sessions_half_open
     windows = [(f"f{i}_{s.val_start}", s.val_start, s.val_end) for i, s in enumerate(plan.splits)]
     windows.append((f"holdout_{plan.final_holdout_start}", plan.final_holdout_start, plan.final_holdout_end))
