@@ -119,6 +119,10 @@ Release gates and installation:
   ON executed 1630 compiled kernel calls. Every one of 11,886,953 compared
   values matched exactly (maximum absolute error zero). This is one session
   in OFF-then-ON order after ordinary PIT warm-up, not a full-run projection.
+  The Numba disk cache had been populated by compiled tests. A separate check
+  against small canonical fixtures in a new process with an unused disk cache
+  passed: first compilation plus parity assertions 1.226 seconds, warm repeat
+  0.034 seconds; both kernels had real nopython signatures.
 - Full validation matrix comparison passed: 64 sessions, 830,330,395 values,
   maximum absolute error zero; all required arrays and metadata compared.
 - Full holdout comparison passed: 105 sessions, 1,378,234,911 values,
@@ -135,13 +139,22 @@ Release gates and installation:
   /opt/scan_matrix_cache/fast_realism_numba_20261026/validation[/holdout].
   Recompared all 169 installed partitions against the tested source with
   atol=rtol=0; the transfer is exact. Original fast_realism/validation[/holdout]
-  is preserved unchanged. Final merged-source launch checks remain to run.
+  is preserved unchanged. Runtime release 724cfe1 is merged into dev.
+- Final merged-source notebook-10 readiness checks passed contract parity,
+  stale-flag and all 64 validation-session freshness checks. A separate final
+  installed-store smoke passed both 64 validation and 105 holdout sessions,
+  including their parity proofs, Numba enabled and shared preparation enabled.
+  Production database connectivity was deliberately not exercised; no stale
+  override was used. Neither MATRICES_STALE.flag nor NB10_NOT_READY.flag exists.
 - No new optimization search was run. Fixed-parameter parity is not a promise
   of identical future asynchronous Optuna trial sequences: execution timing
   can change which completed observations the unchanged sampler sees next.
 
 Execution environment:
-- Docker was initially stopped; restore that state when work finishes.
+- Docker was initially stopped and that state has been restored. The temporary
+  validation container was removed after copying the evidence. Final checks
+  found zero Docker Desktop/backend processes and zero xmrig-named processes.
+  The validation image and named result volume are retained, not running.
 - The initial exact-name XMRig checks missed xmrig_6.26.0_Custome.exe.
   PID 83652 was explicitly stopped after identifying it at approximately
   23:36 UTC. Check all process names matching ^xmrig.*\.exe$ going forward.
@@ -164,3 +177,11 @@ Execution environment:
   separately, and this release selects it for the research study. The original
   matrix store, optimization database and live bot configuration are untouched.
   Unrelated main-worktree edits remain preserved.
+- Evidence index: research_notebooks/bowaka_v2_lab/artifacts/performance_release/
+  20261026/ contains the test XML, full replay comparisons, matrix comparisons,
+  timing reports, verified-copy report and final installed smoke report.
+  Full raw replay payloads and preparation inputs remain in the named volume.
+- To disable only compiled acceleration, retain the new source and new matrix
+  root and turn off the Numba flag. Reverting to non-Numba revision 383f215
+  requires the original matrix root too; do not bypass source-freshness guards.
+  Retired non-fast-realism matrix families were outside this release scope.
