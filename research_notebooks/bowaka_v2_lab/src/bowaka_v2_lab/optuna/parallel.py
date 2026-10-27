@@ -343,8 +343,8 @@ class ParallelDecision:
     * ``"serial"`` — run ``study.optimize`` in-process; the parent SHOULD
       build the fold contexts once (legacy behaviour).
     * ``"process_parallel"`` — spawn workers against the shared storage URL;
-      the parent MUST NOT build fold contexts (each worker rebuilds them
-      via the dotted-factory entrypoint).
+      runtime contexts remain worker-local. The parent may explicitly opt
+      into preparing shared immutable inputs once before worker dispatch.
 
     ``reason`` is a human-readable note surfaced in study user_attrs.
     """

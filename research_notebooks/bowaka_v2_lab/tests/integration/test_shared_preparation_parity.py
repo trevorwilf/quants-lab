@@ -87,6 +87,9 @@ def test_shared_preparation_roundtrip_and_replay(tmp_path, monkeypatch):
     changed = dict(cfg, strategy_version="changed")
     with pytest.raises(ValueError, match="identity"):
         fc.build_fold_contexts(changed, plan, preparation_cache_root=str(root), **kwargs)
+    with pytest.raises(ValueError, match="identity"):
+        fc.build_fold_contexts(cfg, plan, preparation_cache_root=str(root),
+                               **dict(kwargs, symbols=["NARROWED"]))
     data = root / before.fold_id / f"daily_{before.sessions[0]}.parquet"
     data.write_bytes(b"injected corruption")
     with pytest.raises(ValueError, match="Corrupt"):

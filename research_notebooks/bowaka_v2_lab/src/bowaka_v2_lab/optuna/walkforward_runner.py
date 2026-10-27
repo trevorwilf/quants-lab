@@ -984,16 +984,17 @@ def make_walkforward_objective_for_worker(
     objective_artifact_mode: str = "objective_minimal",
     cached_suppliers: bool = True,
     preparation_cache_root: Optional[str] = None,
+    preparation_symbols: Optional[list[str]] = None,
 ) -> Callable[[Any], float]:
     """Worker-side objective factory (speedup report §6.1 / §11.3 Phase 5).
 
     The parallel dispatcher imports this via the dotted reference
     ``bowaka_v2_lab.optuna.walkforward_runner:make_walkforward_objective_for_worker``
     and calls it inside each worker subprocess with ``factory_kwargs``.
-    The worker rebuilds the per-fold runtime contexts from scratch
-    (one-shot cost amortized over the worker's trial slice) so the parent
-    process's closures (which capture large pandas frames) do NOT have to
-    be pickled across the process boundary.
+    Runtime contexts and mutable caches remain worker-local. When provided,
+    checksummed shared inputs and the parent's exact preflight symbol list
+    avoid duplicating immutable preparation; otherwise the worker builds
+    them locally. Parent closures are never pickled across processes.
     """
     cfg = load_config(config_path)
     repo_root = Path(__file__).resolve().parents[5]
@@ -1006,7 +1007,7 @@ def make_walkforward_objective_for_worker(
     # (the study-fbe6b208 incident). Increment cost is a guarded int add.
     from ..utils.profile_counters import bind_process_counters
 
-    bind_process_counters()
+    worker_counters = bind_process_counters()
 
     sim_cfg = SimulationConfig.model_validate(cfg.get("simulation") or {})
     optuna_cfg = cfg.get("optuna", {}) or {}
@@ -1030,7 +1031,17 @@ def make_walkforward_objective_for_worker(
     # every shipping config, and Path(str(None)) == Path('None') downstream
     # false-positives the partition gates.
     lake_root = resolve_lake_root(cfg)
-    symbols = _resolve_symbols(cfg, md, sim_mode=sim_cfg.mode, plan=plan)
+    import time as _time
+    _symbol_start = _time.perf_counter()
+    if preparation_cache_root is not None and preparation_symbols is not None:
+        # Same uncapped parent-preflight list, subsequently checked against
+        # EVERY shared fold's identity. Do not rebuild the PIT universe in each
+        # worker before loading the parent's already-prepared PIT universe.
+        symbols = list(preparation_symbols)
+        worker_counters.inc(worker_shared_symbol_reuse=1)
+    else:
+        symbols = _resolve_symbols(cfg, md, sim_mode=sim_cfg.mode, plan=plan)
+    worker_counters.inc(worker_symbol_resolution_seconds=_time.perf_counter() - _symbol_start)
     holdout_guard = HoldoutGuard(plan.final_holdout_start, plan.final_holdout_end)
     assert_search_space_does_not_affect_context(search_space_overrides)
     # Speedup report v2 §5.8 / Phase 1 — time the worker-side context build
@@ -2702,8 +2713,8 @@ def run_walkforward_study(
     fold_contexts: Optional[tuple] = None
     if parallel_decision.mode == "process_parallel":
         log.info(
-            "process_parallel mode — parent skips build_fold_contexts; "
-            "workers rebuild via the dotted factory (speedup v2 §5.4)"
+            "process_parallel mode — runtime contexts remain worker-local; "
+            "optional shared inputs are prepared once before dispatch"
         )
         objective = _stub_parent_objective_for_parallel
     else:
@@ -2778,6 +2789,7 @@ def run_walkforward_study(
                 "objective_artifact_mode": objective_artifact_mode,
                 "cached_suppliers": cached_suppliers_flag,
                 "preparation_cache_root": _preparation_owner.name if _preparation_owner else None,
+                "preparation_symbols": list(symbols) if _preparation_owner else None,
             },
             n_trials=trials,
             n_jobs=int(study.n_jobs),

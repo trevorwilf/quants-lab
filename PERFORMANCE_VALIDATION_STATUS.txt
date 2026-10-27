@@ -33,6 +33,11 @@ Completed:
   reported as 8): worker counts now observe only local outcome callbacks.
   Trial allocation, sampler seeds/settings and scheduling remain unchanged.
   The test database was ephemeral, synthetic-only and network-isolated.
+- Shared preparation also passes the parent's exact full-window preflight
+  symbol list to workers, checked against every preparation identity. This
+  removes the otherwise duplicated full PIT-union calculation in workers.
+  Spawn/symbol-identity/sampler regression checks: 11 passed in 18.34 seconds.
+  Report: artifacts/performance_release/20261026/shared_preparation_spawn_tests.xml
 - Warm benchmark fixture / replay comparator checks: 5 passed (latest).
   The single-fold benchmark retains the original full-window symbol set,
   recovered from checksummed PIT inputs and verified against the preparation

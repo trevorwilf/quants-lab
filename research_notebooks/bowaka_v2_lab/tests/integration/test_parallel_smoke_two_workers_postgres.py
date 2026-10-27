@@ -68,6 +68,8 @@ def test_parallel_smoke_two_workers(tmp_path, lab_root, shared_preparation):
     assert len(workers) == 2
     assert all(w["error"] is None and w["rss_peak_gib"] > 0 for w in workers)
     assert all(w["profile_counters"]["worker_context_build_seconds"] > 0 for w in workers)
+    assert all(w["profile_counters"].get("worker_shared_symbol_reuse", 0) == int(shared_preparation)
+               for w in workers)
     assert sum(w["n_completed"] for w in workers) == 4
     if shared_preparation:
         assert profile["phase_seconds"]["shared_fold_preparation"] > 0
