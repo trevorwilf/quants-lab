@@ -76,6 +76,10 @@ market_data:
   shared_root: /opt/market_data_cache
 optuna:
   acceleration:
+    # 2026-10-26 release: all 169 matrix sessions and both saved-winner
+    # trading replays matched the original exactly; see PERFORMANCE_VALIDATION_STATUS.txt.
+    numba:
+      enabled: true
     # Prepare immutable PIT/daily/DQ inputs once, then load them in spawned workers.
     # Worker counts, fixed trial allocation, sampler seeds and scheduling are unchanged.
     shared_fold_preparation:
@@ -110,7 +114,7 @@ optuna:
       scope: validation
       separate_holdout_matrix: false
       storage_format: numpy_memmap
-      store_root: /opt/scan_matrix_cache/fast_realism/validation
+      store_root: /opt/scan_matrix_cache/fast_realism_numba_20261026/validation
   cached_suppliers: true
   cost_stress: conservative
   n_jobs: 16

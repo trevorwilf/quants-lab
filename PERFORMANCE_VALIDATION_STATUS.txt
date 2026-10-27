@@ -96,17 +96,18 @@ Completed:
   Report: /validation/nonnumba_timing_summary.json; cache-control harness and
   full-window preparation tests: 6 passed in 5.34 seconds.
 
-Next gates:
+Release gates and installation:
 - Non-Numba changes were fast-forward merged to dev at 383f215.
   Merged notebook-10 readiness check passed contract parity, stale-flag and
   all 64 validation-session freshness checks. Database connectivity was
   deliberately not tested against production; isolated synthetic PostgreSQL
   spawned-worker tests had already passed. All five matrix-source SHA-256
   values remained byte-identical, so no non-Numba rebuild was necessary.
-- Numba remains off in dev while its final full-data gates run.
+- Numba's full-data gates passed; this release enables it in the fast-realism
+  study configuration and selects the verified versioned matrix store.
   Candidate branch: perf/bowaka-numba-gate-20261026. A fresh Git checkout at
   8afa867 supplies the runtime source bytes, avoiding LF/CRLF freshness drift
-  when the validated code is eventually checked out in the main worktree.
+  when the validated code is checked out in the main worktree.
 - Mandatory compiled Numba/adversarial/synthetic matrix checks: 57 passed
   in 12.54 seconds. Fallback execution was not accepted as compiled evidence.
 - Full candidate offline unit/parity/selected integration regression:
@@ -120,7 +121,24 @@ Next gates:
   in OFF-then-ON order after ordinary PIT warm-up, not a full-run projection.
 - Full validation matrix comparison passed: 64 sessions, 830,330,395 values,
   maximum absolute error zero; all required arrays and metadata compared.
-  Holdout-matrix comparison and full fixed-parameter trading replay pending.
+- Full holdout comparison passed: 105 sessions, 1,378,234,911 values,
+  maximum absolute error zero. Total: 169 sessions / 2,208,565,306 values.
+  All 169 sessions passed the standard verifier with vectorized checks.
+  The build executed 274,512 compiled kernel calls. Observed builds took
+  351.49 seconds validation and 229.29 seconds holdout; regression tests ran
+  concurrently, so these are not a controlled full-build speed comparison.
+- Full Numba fixed-parameter replay passed: 10 complete result files,
+  247 trades, zero tolerance, no differences against the original runtime.
+  Decisions, ranks, IDs, orders, fills, trades, equity and objectives all agree.
+  The same equal-input / UUID / forensic-fingerprint qualifications above apply.
+- Copied the verified matrices into a NEW production-volume directory:
+  /opt/scan_matrix_cache/fast_realism_numba_20261026/validation[/holdout].
+  Recompared all 169 installed partitions against the tested source with
+  atol=rtol=0; the transfer is exact. Original fast_realism/validation[/holdout]
+  is preserved unchanged. Final merged-source launch checks remain to run.
+- No new optimization search was run. Fixed-parameter parity is not a promise
+  of identical future asynchronous Optuna trial sequences: execution timing
+  can change which completed observations the unchanged sampler sees next.
 
 Execution environment:
 - Docker was initially stopped; restore that state when work finishes.
@@ -142,6 +160,7 @@ Execution environment:
   the corrected replay output roots include the required bowaka_v2_lab.
 - /validation/off contains an intentionally stopped, INCOMPLETE pure-Python
   matrix build. It must never be treated as a verified complete matrix.
-- Non-Numba source is promoted at 383f215. Production matrices, optimization
-  database and live bot configuration are untouched. Unrelated main-worktree
-  edits remain preserved. Numba is not yet promoted or enabled.
+- Non-Numba source was promoted at 383f215. The verified Numba store is installed
+  separately, and this release selects it for the research study. The original
+  matrix store, optimization database and live bot configuration are untouched.
+  Unrelated main-worktree edits remain preserved.
