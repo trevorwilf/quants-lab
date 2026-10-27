@@ -80,6 +80,9 @@ def test_release_artifact_isolation_is_checked_before_preparation(tmp_path, monk
     args = SimpleNamespace(experiment=tmp_path, out=tmp_path / "temporary", variant="off", matrix_root=None)
     cfg = module.resolved_config(args)
     assert Path(cfg["paths"]["artifact_root"]) == args.out / "bowaka_v2_lab" / "artifacts"
+    assert cfg["optuna"]["acceleration"]["scan_matrix"]["max_cached_sessions"] == 32
+    args.matrix_cache_sessions = 0
+    assert module.resolved_config(args)["optuna"]["acceleration"]["scan_matrix"]["max_cached_sessions"] == 0
     original["paths"]["data_root"] = str(tmp_path / "wrong_strategy")
     with pytest.raises(ValueError, match="data_root"):
         module.resolved_config(args)

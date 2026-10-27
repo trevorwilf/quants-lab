@@ -63,7 +63,7 @@ def resolved_config(args):
     accel = cfg["optuna"].setdefault("acceleration", {})
     accel["numba"] = {"enabled": args.variant == "numba"}
     accel["shared_fold_preparation"] = {"enabled": args.variant != "baseline"}
-    accel["scan_matrix"]["max_cached_sessions"] = 32
+    accel["scan_matrix"]["max_cached_sessions"] = getattr(args, "matrix_cache_sessions", 32)
     accel["scan_matrix"]["max_cached_bytes"] = 2 * 1024**3
     if args.variant != "baseline":
         accel["scan_matrix"]["store_root"] = str(args.out / "matrices" / "validation")
@@ -313,6 +313,9 @@ def _install_preparation_fixture(args, cfg, plan, lake, symbols):
     fixture_args = copy.copy(args)
     fixture_args.out = args.prepared_fixture.parent
     fixture_args.variant = "off"
+    # Match the immutable fixture's original identity, independently of the
+    # runtime cache size being benchmarked. This never changes fixture inputs.
+    fixture_args.matrix_cache_sessions = 32
     fixture_args.matrix_root = Path("/opt/scan_matrix_cache/fast_realism/validation")
     fixture_cfg = resolved_config(fixture_args)
     if getattr(args, "fixture_artifact_root", None):
@@ -361,6 +364,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=2)
     parser.add_argument("--shared", action="store_true")
     parser.add_argument("--matrix-root", type=Path, help="Existing verified matrix root for separate benchmark outputs")
+    parser.add_argument("--matrix-cache-sessions", type=int, default=32,
+                        help="Bound the runtime session cache; zero isolates its performance effect")
     parser.add_argument("--fold-index", type=int, help="Benchmark one validation fold only; default replays all folds and holdout")
     parser.add_argument("--arms", nargs="+", choices=["baseline30", "reduced28"], default=["baseline30", "reduced28"])
     parser.add_argument("--prepared-fixture", type=Path, help="Checksummed immutable preparation for equal-input replay or warm benchmark")
@@ -371,6 +376,8 @@ def main():
         parser.error("Release checks must never bypass matrix freshness")
     if args.workers < 1 or args.repeats < 1:
         parser.error("workers and repeats must be positive")
+    if args.matrix_cache_sessions < 0:
+        parser.error("matrix cache sessions must be nonnegative")
     globals()[args.phase](args)
 
 

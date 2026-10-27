@@ -71,10 +71,33 @@ Completed:
   use the same private stream per fold. No new trial parameters were selected.
   Report: /validation/nonnumba_full_comparison.json (status ok, issues empty).
 
-In progress (NOT a release approval):
-- Isolated warm-loop timing and memory measurements: both saved winners,
-  first validation fold, one warm-up plus three repeats, sequential versions.
-- Merge/smoke verification and Numba full-data tests remain pending.
+- Sequential warm-loop checks completed: both saved winners, first validation
+  fold (20 sessions), one warm-up plus three measured repeats per winner.
+  Median seconds, baseline-winner / reduced-winner:
+    original:             23.823 / 27.591
+    candidate cache 32:   24.567 / 28.373
+    original confirmation:26.165 / 31.990
+    candidate cache 0:    25.279 / 28.293
+  No reliable serial hot-loop speedup OR regression is established: the
+  original-version timing drift exceeds the initial candidate difference.
+  Other host applications were left running. Preparation is excluded; do not
+  project a weekend-run speedup from this limited single-worker measurement.
+  All 16 payload files / 176 trades match exactly in each comparison.
+  Cache 32 reduced matrix-session loads from 160 to 20, with 140 cache hits.
+  Retain the bounded 32-session / 2 GiB-per-store cache, with an explicit zero
+  setting available to disable it. This is an I/O reduction, not a proved
+  serial elapsed-time gain. Worker scheduling and allocation remain unchanged.
+  Peak RSS on the one-fold benchmark: original 1.517 GiB, cache 32 2.283 GiB,
+  cache 0 1.563 GiB. The full-window replay was 6.057 vs 10.082 GiB RSS.
+  Live warm samples: original RssAnon 1,469,432 KiB / RssFile 79,392 KiB;
+  candidate cache 32 RssAnon 1,519,664 KiB / RssFile 877,032 KiB.
+  Samples are not peak private-memory bounds; file-backed pages can be shared
+  between workers. No multiworker memory-reduction claim is made.
+  Report: /validation/nonnumba_timing_summary.json; cache-control harness and
+  full-window preparation tests: 6 passed in 5.34 seconds.
+
+Next gates:
+- Merge/smoke verification, then Numba full-data tests last.
 
 Execution environment:
 - Docker was initially stopped; restore that state when work finishes.
