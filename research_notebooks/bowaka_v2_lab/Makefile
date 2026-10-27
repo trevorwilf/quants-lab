@@ -137,8 +137,9 @@ verify-walkforward-speedup:
 # no sim end-to-end leg. scan-matrix verify stays numba-OFF as the canonical proof.
 verify-walkforward-numba:
 	@set +e; \
-	  $(PYTEST) \
+	  BOWAKA_REQUIRE_NUMBA=1 $(PYTEST) \
 	    tests/unit/scanner/test_numba_scan_feature_parity.py \
+	    tests/unit/scanner/test_numba_fidelity_edges.py \
 	    tests/unit/test_numba_flag_default_off.py \
 	    tests/integration/test_numba_scan_matrix_build_parity.py \
 	    -q --tb=short; \

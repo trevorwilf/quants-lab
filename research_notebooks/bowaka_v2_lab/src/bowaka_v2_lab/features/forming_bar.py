@@ -64,7 +64,10 @@ def compute_prior_daily_baselines(
     if not needed.issubset(df.columns):
         return _empty_baselines()
 
-    if use_numba:
+    # Missing/nonfinite values follow pandas' skipna/ewm semantics. Keep that
+    # established reference path instead of sending them into finite-input
+    # cumulative kernels (where NaN propagation can differ).
+    if use_numba and np.isfinite(df[["open", "high", "low", "close", "volume"]].to_numpy(dtype=np.float64)).all():
         from ._numba_scan_features import _NUMBA_AVAILABLE, compute_baselines_nb
         if _NUMBA_AVAILABLE:
             _o = compute_baselines_nb(
