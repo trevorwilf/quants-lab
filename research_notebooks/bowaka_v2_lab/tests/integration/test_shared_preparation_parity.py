@@ -32,8 +32,9 @@ def test_shared_preparation_roundtrip_and_replay(tmp_path, monkeypatch):
     kwargs = dict(lake_root=lake, feed="iex", symbols=["BBB", "AAA"], paths=_paths(tmp_path),
                   holdout_guard=HoldoutGuard(plan.final_holdout_start, plan.final_holdout_end), cached_suppliers=True)
     original = fc.build_fold_contexts(cfg, plan, **kwargs)
+    original_holdout = fc.build_holdout_context(cfg, plan, **kwargs)
     root = tmp_path / "prepared"
-    for ctx in original:
+    for ctx in (*original, original_holdout):
         save_preparation(ctx, cfg, root)
     def forbidden(*args, **kwargs):
         raise AssertionError("worker must not rebuild shared preparation")
@@ -76,6 +77,18 @@ def test_shared_preparation_roundtrip_and_replay(tmp_path, monkeypatch):
     assert originals == (fc.build_pit_universe_for_sessions,
                          daily_cache_batch.build_daily_cache_for_sessions_from_lake,
                          data_quality.build_data_quality_report)
+    fixture_args.fold_index = None
+    restore = harness._install_preparation_fixture(fixture_args, cfg, plan, lake, kwargs["symbols"])
+    try:
+        full = (*fc.build_fold_contexts(cfg, plan, **kwargs), fc.build_holdout_context(cfg, plan, **kwargs))
+        for expected, actual in zip((*original, original_holdout), full):
+            assert actual.universe_by_session == expected.universe_by_session
+            assert actual.startup_dq_report == expected.startup_dq_report
+            for day in actual.sessions:
+                pd.testing.assert_frame_equal(actual.daily_cache_by_session[day],
+                                              expected.daily_cache_by_session[day], check_exact=True)
+    finally:
+        restore()
     before, after = original[0], loaded[0]
     run_kwargs = {k: kwargs[k] for k in ("lake_root", "feed", "symbols", "paths")}
     run_kwargs.update(val_start=before.val_start, val_end=before.val_end)

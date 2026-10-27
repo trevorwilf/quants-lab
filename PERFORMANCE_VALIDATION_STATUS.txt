@@ -22,9 +22,9 @@ Completed:
   Both arms have zero robust_ok and zero qualified finalists. The saved
   winners are fallback rankings, not promotion-ready trading strategies.
 - Non-Numba unit/parity/selected offline integration suite:
-  Final pass after telemetry correction: 1792 passed, 1 skipped,
-  3 deselected, 15 warnings in 113.14 seconds.
-  Report: artifacts/performance_release/20261026/nonnumba_tests.xml
+  Final pass after fixture/path-guard corrections: 1794 passed, 1 skipped,
+  3 deselected, 15 warnings in 115.53 seconds.
+  Report: artifacts/performance_release/20261026/nonnumba_tests_current.xml
 - Additional offline holdout/cache/matrix integration tests:
   23 passed, 2 skipped, 4 deselected, 8 warnings in 84.02 seconds.
 - Real PostgreSQL/two-spawned-worker tests with shared preparation off and
@@ -39,24 +39,41 @@ Completed:
   fast_realism retains its original inexpensive capped preflight probe.
   Spawn/symbol-identity/sampler regression checks: 11 passed in 18.34 seconds.
   Report: artifacts/performance_release/20261026/shared_preparation_spawn_tests.xml
-- Warm benchmark fixture / replay comparator checks: 5 passed (latest).
+- Full-window fixture / replay comparator checks: 6 passed (latest).
   The single-fold benchmark retains the original mode's preflight symbol
   set: the ordinary lake probe in fast_realism, or the full-window PIT union
   from checksummed inputs in intended_realism. The preparation identity
   checks exact equality; configured coverage semantics remain unchanged.
-  The fixture
-  is identity/checksum checked and every substituted preparation function
-  is restored before any backtest is timed. Full end-to-end fidelity replays
-  do not use this benchmark fixture.
+  The fixture is identity/checksum checked and every substituted preparation function
+  is restored before any backtest runs. The corrected full historical replays
+  use these equal inputs; they are NOT an independent cold-preparation
+  comparison. Trading engines, suppliers, trial-dependent quality checks,
+  freshness validation and holdout guards remain independent and active.
+- The two initial cold attempts completed all four preparation windows
+  (20, 22, 22 and 105 sessions), then failed the artifact-path isolation guard
+  before their first backtest. Harness output paths lacked bowaka_v2_lab.
+  This is fixed, with path isolation checked before expensive preparation.
+  Cold setup took 6773.74 and 6300.19 seconds; these concurrent/contended
+  timings are NOT a performance benchmark or a passing replay result.
+  The candidate saved all four checksummed preparation inputs before failing.
+- Confirmed byte-identical original/candidate preparation source files:
+  universe/builder.py, data/daily_cache_batch.py, data/data_quality.py,
+  data/dq_levels.py, data/suppliers.py, scanner/session_minute_window_supplier.py,
+  and common/marketdata/store.py. cached_suppliers.daily_bars/get_or_set
+  method ASTs are identical. Full-window fixture/guard checks: 6 passed.
+- Focused Optuna/cache/handoff regression pass: 278 passed, 10 warnings.
+- Full historical equal-input replay passed for both saved winners over all
+  three validation folds (20, 22, 22 sessions) and final holdout (105 sessions).
+  All 10 complete result files match exactly, with zero numerical tolerance:
+  247 trades (baseline winner 91, reduced winner 156), plus decisions, ranks,
+  trading IDs, orders, fills, equity, objective inputs and combined objectives.
+  Only forensic config_hash/run_id fields are excluded; UUID relationships
+  use the same private stream per fold. No new trial parameters were selected.
+  Report: /validation/nonnumba_full_comparison.json (status ok, issues empty).
 
 In progress (NOT a release approval):
-- Full historical baseline and non-Numba fixed-parameter replays for BOTH
-  saved winners across all three validation folds and the final holdout.
-- Exact decisions, ranks, trading IDs, orders, fills, trades, equity and
-  objective comparison. Only forensic config_hash and run_id are excluded;
-  the same private UUID stream is used for each fold. No tolerance is
-  permitted for non-Numba results.
-- Isolated warm-loop timing and memory measurements remain pending.
+- Isolated warm-loop timing and memory measurements: both saved winners,
+  first validation fold, one warm-up plus three repeats, sequential versions.
 - Merge/smoke verification and Numba full-data tests remain pending.
 
 Execution environment:
@@ -72,8 +89,11 @@ Execution environment:
   NumPy 2.2.6, pandas 3.0.1, Numba 0.61.2. The production container has no
   changes to those environment packages relative to its base image.
 - Full data output volume: bowaka_perf_validation_20261026 (/validation).
-  Baseline replay: /validation/baseline/replay
-  Non-Numba replay: /validation/nonnumba/replay
+  Corrected baseline replay: /validation/baseline_fixed/replay
+  Corrected non-Numba replay: /validation/nonnumba_fixed/replay
+  Immutable input fixture: /validation/nonnumba/shared_inputs
+  Its recorded forensic artifact root is /validation/nonnumba/artifacts;
+  the corrected replay output roots include the required bowaka_v2_lab.
 - /validation/off contains an intentionally stopped, INCOMPLETE pure-Python
   matrix build. It must never be treated as a verified complete matrix.
 - No production source, matrix, optimization database or bot config has

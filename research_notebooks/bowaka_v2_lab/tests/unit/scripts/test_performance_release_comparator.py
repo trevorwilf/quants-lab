@@ -1,4 +1,5 @@
 import importlib.util
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -66,3 +67,19 @@ def test_prepared_symbols_preserve_full_uncapped_union_and_reject_corruption(tmp
     from bowaka_v2_lab.optuna import walkforward_runner
     monkeypatch.setattr(walkforward_runner, "_resolve_symbols", lambda *args, **kwargs: ["ORIGINAL_PROBE"])
     assert module._prepared_symbols({"simulation": {"mode": "fast_realism"}}, plan, tmp_path) == ["ORIGINAL_PROBE"]
+
+
+def test_release_artifact_isolation_is_checked_before_preparation(tmp_path, monkeypatch):
+    module = _module("validate_performance_release")
+    import bowaka_v2_lab.config as config
+    lab = tmp_path / "bowaka_v2_lab"
+    original = {"paths": {"lab_root": str(lab), "data_root": str(lab / "data"),
+                           "artifact_root": str(lab / "original_artifacts")},
+                "optuna": {"acceleration": {"scan_matrix": {}}}}
+    monkeypatch.setattr(config, "load_config", lambda path: copy.deepcopy(original))
+    args = SimpleNamespace(experiment=tmp_path, out=tmp_path / "temporary", variant="off", matrix_root=None)
+    cfg = module.resolved_config(args)
+    assert Path(cfg["paths"]["artifact_root"]) == args.out / "bowaka_v2_lab" / "artifacts"
+    original["paths"]["data_root"] = str(tmp_path / "wrong_strategy")
+    with pytest.raises(ValueError, match="data_root"):
+        module.resolved_config(args)

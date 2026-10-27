@@ -54,10 +54,10 @@ def _timed_partition(day, cfg, lake_root, feed, **kwargs):
 
 
 def resolved_config(args):
-    from bowaka_v2_lab.config import load_config
+    from bowaka_v2_lab.config import BowakaV2Paths, load_config
     cfg = load_config(args.experiment / "reduced28" / "config.yml")
     cfg.pop("_source_path", None)
-    cfg["paths"]["artifact_root"] = str(args.out / "artifacts")
+    cfg["paths"]["artifact_root"] = str(args.out / "bowaka_v2_lab" / "artifacts")
     # Never connect to the production Optuna database, even if extended later.
     cfg["optuna"]["storage"] = "sqlite:///:memory:"
     accel = cfg["optuna"].setdefault("acceleration", {})
@@ -69,6 +69,8 @@ def resolved_config(args):
         accel["scan_matrix"]["store_root"] = str(args.out / "matrices" / "validation")
     if args.matrix_root:
         accel["scan_matrix"]["store_root"] = str(args.matrix_root)
+    # Fail before any expensive preparation if an output path is inadmissible.
+    BowakaV2Paths.from_config(cfg, repo_root=Path(__file__).resolve().parents[3]).assert_strategy_isolation()
     # Select both arm winners without consulting new holdout outcomes.
     # Frozen parameters absent from reduced28 remain their original config values.
     return cfg
@@ -222,7 +224,7 @@ def replay(args):
             restore_fixture()  # never replace any function in the timed replay
         all_contexts = [*contexts, *([holdout] if holdout is not None else [])]
         prep_seconds = time.perf_counter() - start
-        if args.variant != "baseline" and not args.shared:
+        if args.variant != "baseline" and not args.shared and not args.prepared_fixture:
             from bowaka_v2_lab.optuna.shared_preparation import save_preparation
             for context in all_contexts:
                 save_preparation(context, cfg, args.out / "shared_inputs")
@@ -272,6 +274,9 @@ def replay(args):
             "shared": args.shared, "prep_seconds": prep_seconds, "records": records,
             "symbol_resolution_seconds": symbol_seconds,
             "preparation_fixture": str(args.prepared_fixture) if args.prepared_fixture else None,
+            "fixture_artifact_root": str(getattr(args, "fixture_artifact_root", None)),
+            "preparation_contract": ("verified equal-input replay; not independent cold-preparation comparison"
+                                     if args.prepared_fixture else "cold or worker-shared preparation"),
             "counters": counters.snapshot(),
             "peak_parent_rss_gib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024**2,
             "canonical_exclusions": ["config_hash", "run_id"],
@@ -279,14 +284,14 @@ def replay(args):
 
 
 def _install_preparation_fixture(args, cfg, plan, lake, symbols):
-    """Benchmark-only: supply verified equal inputs to BOTH context constructors.
+    """Supply verified equal immutable inputs to independent replay engines.
 
-    This avoids repeating the long cold preparation for a warm-loop benchmark.
-    Full end-to-end fidelity runs do not use this option. All substitutions are
-    restored before timing a single backtest; freshness checks stay active.
+    This is an equal-input replay, not an independent cold-preparation test.
+    All substitutions are restored before running a single backtest. Matrix
+    freshness, holdout guards and trial-dependent checks stay active.
     """
-    if args.fold_index is None or args.shared or len(plan.splits) != 1:
-        raise ValueError("A preparation fixture is only for a single-fold warm benchmark")
+    if args.shared:
+        raise ValueError("Select either a preparation fixture or the worker shared-input path")
     import importlib.util
     import sys
     from bowaka_v2_lab.optuna import fold_context as fc
@@ -305,32 +310,42 @@ def _install_preparation_fixture(args, cfg, plan, lake, symbols):
             sys.modules[name] = module
             spec.loader.exec_module(module)
         load_preparation = sys.modules["bowaka_v2_lab.optuna.shared_preparation"].load_preparation
-    split = plan.splits[0]
-    sessions = calendar_sessions_half_open(split.val_start, split.val_end)
-    matches = list(args.prepared_fixture.glob(f"f*_{split.val_start}"))
-    if len(matches) != 1:
-        raise ValueError("Expected exactly one matching prepared validation fold")
     fixture_args = copy.copy(args)
     fixture_args.out = args.prepared_fixture.parent
     fixture_args.variant = "off"
     fixture_args.matrix_root = Path("/opt/scan_matrix_cache/fast_realism/validation")
     fixture_cfg = resolved_config(fixture_args)
-    prepared = load_preparation(args.prepared_fixture, matches[0].name, fixture_cfg,
-                               feed=cfg["market_data"]["feed"], lake_root=lake, symbols=symbols, sessions=sessions)
-    if prepared["startup_dq_failure"] or prepared["startup_dq_report"] is None:
-        raise ValueError("Benchmark preparation must contain a passing cached DQ report")
+    if getattr(args, "fixture_artifact_root", None):
+        # Forensic location in the source identity only, never the replay's
+        # output path. Supports preparation saved before the path-guard fix.
+        fixture_cfg["paths"]["artifact_root"] = str(args.fixture_artifact_root)
+    windows = [(f"f*_{s.val_start}", s.val_start, s.val_end) for s in plan.splits]
+    if args.fold_index is None:
+        windows.append((f"holdout_{plan.final_holdout_start}", plan.final_holdout_start, plan.final_holdout_end))
+    prepared_windows = {}
+    for pattern, first, last in windows:
+        sessions = calendar_sessions_half_open(first, last)
+        matches = list(args.prepared_fixture.glob(pattern))
+        if len(matches) != 1:
+            raise ValueError("Expected exactly one matching prepared fold")
+        prepared = load_preparation(args.prepared_fixture, matches[0].name, fixture_cfg,
+                                   feed=cfg["market_data"]["feed"], lake_root=lake, symbols=symbols, sessions=sessions)
+        if prepared["startup_dq_failure"] or prepared["startup_dq_report"] is None:
+            raise ValueError("Replay preparation must contain a passing cached DQ report")
+        prepared_windows[tuple(sessions)] = prepared
+    def window(days):
+        try:
+            return prepared_windows[tuple(days)]
+        except KeyError as exc:
+            raise ValueError("Preparation requested for a different window") from exc
     original = (fc.build_pit_universe_for_sessions, dc.build_daily_cache_for_sessions_from_lake, dq.build_data_quality_report)
     def universe(days, *a, **kw):
-        if list(days) != sessions:
-            raise ValueError("Prepared universe requested for a different window")
-        return prepared["universe"]
+        return window(days)["universe"]
     def daily(root, eligible, days, **kw):
-        if list(days) != sessions:
-            raise ValueError("Prepared daily cache requested for a different window")
-        return prepared["daily_cache"]
+        return window(days)["daily_cache"]
     fc.build_pit_universe_for_sessions = universe
     dc.build_daily_cache_for_sessions_from_lake = daily
-    dq.build_data_quality_report = lambda **kw: copy.deepcopy(prepared["startup_dq_report"])
+    dq.build_data_quality_report = lambda **kw: copy.deepcopy(window(kw["sessions"])["startup_dq_report"])
     def restore():
         fc.build_pit_universe_for_sessions, dc.build_daily_cache_for_sessions_from_lake, dq.build_data_quality_report = original
     return restore
@@ -348,7 +363,8 @@ def main():
     parser.add_argument("--matrix-root", type=Path, help="Existing verified matrix root for separate benchmark outputs")
     parser.add_argument("--fold-index", type=int, help="Benchmark one validation fold only; default replays all folds and holdout")
     parser.add_argument("--arms", nargs="+", choices=["baseline30", "reduced28"], default=["baseline30", "reduced28"])
-    parser.add_argument("--prepared-fixture", type=Path, help="Checksummed equal-input preparation for a separate single-fold warm benchmark")
+    parser.add_argument("--prepared-fixture", type=Path, help="Checksummed immutable preparation for equal-input replay or warm benchmark")
+    parser.add_argument("--fixture-artifact-root", type=Path, help="Original source preparation's forensic artifact path, if different")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING)
     if os.environ.get("BOWAKA_V2_ALLOW_STALE_SCAN_MATRIX"):
