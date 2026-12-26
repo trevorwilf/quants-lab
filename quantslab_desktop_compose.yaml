@@ -24,7 +24,8 @@
 # Required .env variables:
 #   TRUENAS_LAN_IP=192.168.1.54
 #   JUPYTER_TOKEN=<your-token>
-#   MONGO_ROOT_PASSWORD=<mongo-password>
+#   QUANTSLAB_MONGO_PASSWORD=<login quantslab: only the candle database>
+#   QUANTSLAB_POSTGRES_PASSWORD=<login quantslab_ro: may only read>
 #
 # Usage:
 #   docker compose -f quantslab_desktop_compose.yaml up -d
@@ -99,7 +100,7 @@ services:
 
     environment:
       # ── MongoDB on the Trading Pod (over LAN) ──
-      MONGO_URI: "mongodb://admin:${MONGO_ROOT_PASSWORD:?Set MONGO_ROOT_PASSWORD in .env}@${TRUENAS_LAN_IP:?Set TRUENAS_LAN_IP in .env}:27017/quants_lab?authSource=admin&retryWrites=true&w=majority"
+      MONGO_URI: "mongodb://quantslab:${QUANTSLAB_MONGO_PASSWORD:?Set QUANTSLAB_MONGO_PASSWORD in .env}@${TRUENAS_LAN_IP:?Set TRUENAS_LAN_IP in .env}:27017/quants_lab?authSource=admin&retryWrites=true&w=majority"
       MONGO_DATABASE: "quants_lab"
 
       # ── Optuna Postgres (local to this stack) ──
@@ -125,7 +126,7 @@ services:
       TZ: "America/Boise"
 
       # instack postgres server
-      HBOT_DB_URL: "postgresql+psycopg2://hbot:${POSTGRES_PASSWORD}@${TRUENAS_LAN_IP}:5432/hummingbot_api"
+      HBOT_DB_URL: "postgresql+psycopg2://quantslab_ro:${QUANTSLAB_POSTGRES_PASSWORD:?Set QUANTSLAB_POSTGRES_PASSWORD in .env}@${TRUENAS_LAN_IP}:5432/hummingbot_api"
 
     volumes:
       # Persistent named volumes for the market-data lake + scan-matrix cache. These
